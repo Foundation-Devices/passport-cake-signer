@@ -102,6 +102,14 @@ const KEY_IMAGES_FILE: &str = "cake-key-images"; // exported key images
 const UNSIGNED_TX_FILE: &str = "unsigned_monero_tx";
 const SIGNED_TX_FILE: &str = "signed_monero_tx"; // wallet2 signed_tx_set; Cake imports to broadcast
 const WALLET_BOOK_FILE: &str = "wallets.json";
+// Cake output cache for key-image sync, kept apart from wallets.json (SFT-8768).
+const OUTPUT_CACHE_FILE: &str = "synced-outputs.bin";
+
+/// Cleared when wallets.json exists but could not be read. From then on the app
+/// never writes it, so a book it failed to load (and the imported seeds in it)
+/// is never replaced by an empty one (SFT-8768).
+static WALLET_BOOK_WRITABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
 const IMPORTED_RESTORE_HEIGHT: u64 = 0; // Imported seeds may be old; full scan is safest.
 const VERIFY_ACCOUNT_LIMIT: u32 = 4;
 const VERIFY_SUBADDRESS_LIMIT: u32 = 100;
@@ -258,10 +266,23 @@ fn app_main(cx: AppContext, ui: AppWindow) {
         log::error!("cannot create data dir {}: {e}", data_dir.display());
     }
 
-    let mut wallet_book = load_wallet_book(&data_dir).unwrap_or_else(|e| {
-        log::warn!("could not load wallet book: {e}");
-        wallets::WalletBook::new(PAIR_RESTORE_HEIGHT)
-    });
+    let mut wallet_book = match load_wallet_book(&data_dir) {
+        Ok(book) => book,
+        Err(e) => {
+            // Fail closed: run with the default wallet, but never write over a
+            // book that exists and could not be read.
+            log::error!("could not load wallet book, leaving it untouched: {e}");
+            WALLET_BOOK_WRITABLE.store(false, std::sync::atomic::Ordering::SeqCst);
+            set_status(
+                &ui,
+                "Saved wallets could not be read. Passport Prime has left them unchanged and will not save wallet changes this session.",
+            );
+            wallets::WalletBook::new(PAIR_RESTORE_HEIGHT)
+        }
+    };
+    if WALLET_BOOK_WRITABLE.load(std::sync::atomic::Ordering::SeqCst) {
+        prepare_output_cache(&data_dir, &mut wallet_book);
+    }
     if wallet_book.ensure_selected_usable(&app_seed) {
         if let Err(e) = save_wallet_book(&data_dir, &wallet_book) {
             log::warn!("could not persist wallet fallback selection: {e}");
@@ -922,7 +943,7 @@ fn app_main(cx: AppContext, ui: AppWindow) {
                                 return;
                             }
                         };
-                        let save = (st.data_dir.clone(), st.wallet_book.clone());
+                        let save = (st.data_dir.clone(), st.wallet_book.clone(), wallet_id.clone());
                         let info = keyimage_sync_detail(&response_export);
                         let Some(ki) = monero::keyimage::build_key_image_export(&response_export, &keys) else {
                             drop(st);
@@ -931,7 +952,7 @@ fn app_main(cx: AppContext, ui: AppWindow) {
                         };
                         st.last_keyimages = Some(WalletArtifact { wallet_id, bytes: ki });
                         drop(st);
-                        if let Err(e) = save_wallet_book(&save.0, &save.1) {
+                        if let Err(e) = save_output_cache(&save.0, &save.1, Some(&save.2)) {
                             set_status(&ui, &format!("Could not save Cake output sync: {e}"));
                             return;
                         }
@@ -2207,13 +2228,16 @@ fn build_ql_key_image_ur(
         let key_images = monero::keyimage::build_key_image_export(&response_export, &keys)
             .ok_or_else(|| "Could not build key images from those outputs.".to_string())?;
         st.last_keyimages = Some(WalletArtifact {
-            wallet_id,
+            wallet_id: wallet_id.clone(),
             bytes: key_images.clone(),
         });
-        (key_images, (st.data_dir.clone(), st.wallet_book.clone()))
+        (
+            key_images,
+            (st.data_dir.clone(), st.wallet_book.clone(), wallet_id),
+        )
     };
 
-    if let Err(e) = save_wallet_book(&save.0, &save.1) {
+    if let Err(e) = save_output_cache(&save.0, &save.1, Some(&save.2)) {
         log::warn!("could not persist QL key-image sync cache: {e}");
     }
 
@@ -2718,6 +2742,8 @@ fn reset_transaction_ui(ui: &AppWindow) {
     cb.set_dest_address("".into());
     cb.set_dest_addresses(model_from_strings(Vec::new()));
     cb.set_dest_address_labels(model_from_strings(Vec::new()));
+    cb.set_dest_amounts(model_from_strings(Vec::new()));
+    cb.set_dest_headings(model_from_strings(Vec::new()));
 }
 
 fn clear_verify_ui(ui: &AppWindow) {
@@ -3171,10 +3197,7 @@ fn verify_address_scan(ui: &AppWindow, state: &Arc<Mutex<AppState>>) {
     let data = match scan {
         ScanQrResult::Qr { data, .. } => data,
         ScanQrResult::Ur2 { ur_type, .. } => {
-            set_status(
-                ui,
-                &format!("That is a {ur_type} code, not an address."),
-            );
+            set_status(ui, &format!("That is a {ur_type} code, not an address."));
             return;
         }
         _ => return,
@@ -3478,10 +3501,21 @@ fn populate_review(ui: &AppWindow, s: &TxSummary) {
         monero::format_xmr(s.fee_atomic).into()
     });
     cb.set_output_count(s.output_count as i32);
-    cb.set_dest_address(truncate(s.destinations.first().map(String::as_str).unwrap_or("")).into());
-    cb.set_dest_addresses(model_from_strings(s.destinations.clone()));
+    // One review page per recipient, each with its own amount (SFT-8768). The
+    // addresses were derived on the device from the keys the signer pays.
+    let pages = s.review_recipients();
+    cb.set_dest_address(truncate(pages.first().map(|r| r.address.as_str()).unwrap_or("")).into());
+    cb.set_dest_addresses(model_from_strings(
+        pages.iter().map(|r| r.address.clone()).collect(),
+    ));
     cb.set_dest_address_labels(model_from_strings(
-        s.destinations.iter().map(|addr| truncate(addr)).collect(),
+        pages.iter().map(|r| truncate(&r.address)).collect(),
+    ));
+    cb.set_dest_amounts(model_from_strings(
+        pages.iter().map(|r| r.amount_xmr.clone()).collect(),
+    ));
+    cb.set_dest_headings(model_from_strings(
+        pages.iter().map(|r| r.heading.clone()).collect(),
     ));
     let indices = if s.subaddr_indices.is_empty() {
         "none".to_string()
@@ -3540,55 +3574,109 @@ fn load_wallet_book(dir: &Path) -> anyhow::Result<wallets::WalletBook> {
     load_wallet_book_impl(dir)
 }
 
+/// A missing book is a fresh install. Any other failure (unreadable, corrupt,
+/// over the read limit) is an error the caller must not paper over.
 #[cfg(not(keyos))]
 fn load_wallet_book_impl(dir: &Path) -> anyhow::Result<wallets::WalletBook> {
-    let path = dir.join(WALLET_BOOK_FILE);
-    if !path.exists() {
-        return Ok(wallets::WalletBook::new(PAIR_RESTORE_HEIGHT));
-    }
-    let text = std::fs::read_to_string(path)?;
-    wallets::from_json(&text, PAIR_RESTORE_HEIGHT).map_err(|e| anyhow::anyhow!("{e}"))
+    let file = match std::fs::File::open(dir.join(WALLET_BOOK_FILE)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(wallets::WalletBook::new(PAIR_RESTORE_HEIGHT));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    wallets::from_reader(file, PAIR_RESTORE_HEIGHT).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 #[cfg(keyos)]
 fn load_wallet_book_impl(_dir: &Path) -> anyhow::Result<wallets::WalletBook> {
     let fs = FileSystem::default();
-    match read_text_fs_limited(
-        &fs,
+    let file = match fs.open_file(
         WALLET_BOOK_FILE,
         fs::Location::AppData,
-        65_536,
-        "wallets",
+        fs::OpenFlags {
+            read: true,
+            write: false,
+            create: false,
+        },
     ) {
-        Ok(text) => {
-            wallets::from_json(&text, PAIR_RESTORE_HEIGHT).map_err(|e| anyhow::anyhow!("{e}"))
-        }
-        Err(_) => Ok(wallets::WalletBook::new(PAIR_RESTORE_HEIGHT)),
-    }
+        Ok(file) => file,
+        Err(fs::Error::FileNotFound) => return Ok(wallets::WalletBook::new(PAIR_RESTORE_HEIGHT)),
+        Err(e) => anyhow::bail!("open {WALLET_BOOK_FILE}: {e:?}"),
+    };
+    wallets::from_reader(file, PAIR_RESTORE_HEIGHT).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 fn save_wallet_book(dir: &Path, book: &wallets::WalletBook) -> anyhow::Result<()> {
-    save_wallet_book_impl(dir, book)
+    if !WALLET_BOOK_WRITABLE.load(std::sync::atomic::Ordering::SeqCst) {
+        anyhow::bail!("saved wallets could not be read at startup, so they are left unchanged");
+    }
+    // `to_json` enforces WALLET_BOOK_MAX_BYTES, so nothing is written that the
+    // loader would refuse.
+    let json = wallets::to_json(book).map_err(|e| anyhow::anyhow!("{e}"))?;
+    write_app_data(dir, WALLET_BOOK_FILE, json.as_bytes())
+}
+
+/// Persist the synced-output cache. `priority_id` is the wallet that just
+/// synced, so it is kept if the cache has to drop wallets to fit.
+fn save_output_cache(
+    dir: &Path,
+    book: &wallets::WalletBook,
+    priority_id: Option<&str>,
+) -> anyhow::Result<()> {
+    if !WALLET_BOOK_WRITABLE.load(std::sync::atomic::Ordering::SeqCst) {
+        anyhow::bail!("saved wallets could not be read at startup, so they are left unchanged");
+    }
+    let bytes = wallets::encode_output_cache(book, priority_id);
+    write_app_data(dir, OUTPUT_CACHE_FILE, &bytes)
+}
+
+/// At startup: move an output cache still held inside an older wallets.json
+/// into its own file and rewrite the book without it, or else load the cache
+/// file. The cache is rebuildable, so problems here are logged, not fatal.
+fn prepare_output_cache(dir: &Path, book: &mut wallets::WalletBook) {
+    if wallets::has_inline_output_cache(book) {
+        match save_output_cache(dir, book, None) {
+            Ok(()) => {
+                if let Err(e) = save_wallet_book(dir, book) {
+                    log::warn!("could not rewrite wallet book after moving output cache: {e}");
+                }
+            }
+            Err(e) => log::warn!("could not move output cache out of wallet book: {e}"),
+        }
+        return;
+    }
+    match read_app_data(
+        dir,
+        OUTPUT_CACHE_FILE,
+        wallets::OUTPUT_CACHE_MAX_BYTES as u64,
+    ) {
+        Ok(Some(bytes)) => {
+            if let Err(e) = wallets::apply_output_cache(book, &bytes) {
+                log::warn!("ignoring unreadable output cache: {e}");
+            }
+        }
+        Ok(None) => {}
+        Err(e) => log::warn!("could not read output cache: {e}"),
+    }
 }
 
 #[cfg(not(keyos))]
-fn save_wallet_book_impl(dir: &Path, book: &wallets::WalletBook) -> anyhow::Result<()> {
+fn write_app_data(dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let json = wallets::to_json(book).map_err(|e| anyhow::anyhow!("{e}"))?;
-    std::fs::write(dir.join(WALLET_BOOK_FILE), json)?;
+    std::fs::write(dir.join(name), bytes)?;
     Ok(())
 }
 
 #[cfg(keyos)]
-fn save_wallet_book_impl(_dir: &Path, book: &wallets::WalletBook) -> anyhow::Result<()> {
+fn write_app_data(_dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
 
-    let json = wallets::to_json(book).map_err(|e| anyhow::anyhow!("{e}"))?;
     let fs = FileSystem::default();
     {
         let mut file = fs
             .open_file(
-                WALLET_BOOK_FILE,
+                name,
                 fs::Location::AppData,
                 fs::OpenFlags {
                     read: true,
@@ -3596,14 +3684,58 @@ fn save_wallet_book_impl(_dir: &Path, book: &wallets::WalletBook) -> anyhow::Res
                     create: true,
                 },
             )
-            .map_err(|e| anyhow::anyhow!("open {WALLET_BOOK_FILE}: {e:?}"))?;
+            .map_err(|e| anyhow::anyhow!("open {name}: {e:?}"))?;
         file.seek(SeekFrom::Start(0))?;
-        file.write_all(json.as_bytes())?;
+        file.write_all(bytes)?;
         file.truncate()
-            .map_err(|e| anyhow::anyhow!("truncate {WALLET_BOOK_FILE}: {e:?}"))?;
+            .map_err(|e| anyhow::anyhow!("truncate {name}: {e:?}"))?;
         file.flush()?;
     }
     Ok(())
+}
+
+/// Read an app-data file capped at `max` bytes; `Ok(None)` if it does not exist.
+#[cfg(not(keyos))]
+fn read_app_data(dir: &Path, name: &str, max: u64) -> anyhow::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(dir.join(name)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut buf = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        anyhow::bail!("{name} is too large (maximum {max} bytes)");
+    }
+    Ok(Some(buf))
+}
+
+#[cfg(keyos)]
+fn read_app_data(_dir: &Path, name: &str, max: u64) -> anyhow::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let fs = FileSystem::default();
+    let file = match fs.open_file(
+        name,
+        fs::Location::AppData,
+        fs::OpenFlags {
+            read: true,
+            write: false,
+            create: false,
+        },
+    ) {
+        Ok(file) => file,
+        Err(fs::Error::FileNotFound) => return Ok(None),
+        Err(e) => anyhow::bail!("open {name}: {e:?}"),
+    };
+    let mut buf = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| anyhow::anyhow!("read {name}: {e:?}"))?;
+    if buf.len() as u64 > max {
+        anyhow::bail!("{name} is too large (maximum {max} bytes)");
+    }
+    Ok(Some(buf))
 }
 
 fn loc_label(loc: fs::Location) -> &'static str {
@@ -3659,18 +3791,6 @@ fn read_bytes_fs_limited(
         anyhow::bail!("{path} is too large (maximum {max} bytes)");
     }
     Ok(buf)
-}
-
-#[cfg(keyos)]
-fn read_text_fs_limited(
-    filesystem: &FileSystem,
-    path: &str,
-    location: fs::Location,
-    max: u64,
-    label: &str,
-) -> anyhow::Result<String> {
-    let bytes = read_bytes_fs_limited(filesystem, path, location, max)?;
-    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{label} file is not UTF-8"))
 }
 
 /// Write exchange artifacts to the app's predictable Airlock directory. This
@@ -3798,6 +3918,59 @@ fn seed_demo_unsigned(filename: &str, bytes: &[u8]) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SFT-8768: a wallets.json that exists but cannot be read must surface as
+    /// an error (the app then refuses to overwrite it), not as an empty book.
+    #[test]
+    fn wallet_book_load_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "cake-signer-sft8768-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing: a fresh install gets the default book.
+        assert!(load_wallet_book(&dir).is_ok());
+
+        // Corrupt (for example a save cut short): an error, not a fresh book.
+        std::fs::write(
+            dir.join(WALLET_BOOK_FILE),
+            b"{\"version\": 1, \"selected_id\": ",
+        )
+        .unwrap();
+        assert!(load_wallet_book(&dir).is_err());
+
+        // A valid book larger than 64 KiB, as older builds wrote, still loads.
+        let mut value =
+            serde_json::to_value(wallets::WalletBook::new(PAIR_RESTORE_HEIGHT)).unwrap();
+        value["records"][0]["synced_outputs"] = serde_json::to_value(
+            (0..300u32)
+                .map(|i| {
+                    (
+                        i,
+                        monero::keyimage::OutEntry {
+                            pubkey: [1; 32],
+                            tx_pubkey: [2; 32],
+                            additional: vec![],
+                            internal_idx: i as u64,
+                            major: 0,
+                            minor: 0,
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>(),
+        )
+        .unwrap();
+        let legacy = serde_json::to_string_pretty(&value).unwrap();
+        assert!(legacy.len() > 64 * 1024);
+        std::fs::write(dir.join(WALLET_BOOK_FILE), legacy).unwrap();
+        let book = load_wallet_book(&dir).unwrap();
+        assert_eq!(book.records[0].synced_outputs.len(), 300);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn accepts_launcher_unsigned_transaction_handoff() {

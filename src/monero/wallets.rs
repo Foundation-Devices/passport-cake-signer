@@ -33,6 +33,23 @@ const MAX_LABEL_CHARS: usize = 33;
 const MAX_RECORD_ID_BYTES: usize = 96;
 const MAX_SYNCED_OUTPUTS: usize = 8_192;
 
+/// Largest `wallets.json` this app writes. The book holds only wallet identity
+/// (at most 16 records, labels, ids and sealed seed phrases), so it stays far
+/// below this; `to_json` refuses to produce anything larger rather than write a
+/// file the loader might not read back (SFT-8768).
+pub const WALLET_BOOK_MAX_BYTES: usize = 64 * 1024;
+/// Largest `wallets.json` the loader accepts. Deliberately far above
+/// [`WALLET_BOOK_MAX_BYTES`]: books written before SFT-8768 carried the Cake
+/// output cache inline and could grow well past 64 KiB, and they must still
+/// load (and migrate) instead of being treated as missing.
+pub const WALLET_BOOK_READ_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Largest synced-output cache file, for both writing and reading.
+pub const OUTPUT_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const OUTPUT_CACHE_MAGIC: &[u8; 8] = b"CKSOUT01";
+const MAX_ADDITIONAL_KEYS: usize = 1_024;
+
+const _: () = assert!(WALLET_BOOK_READ_MAX_BYTES >= WALLET_BOOK_MAX_BYTES);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WalletKind {
     DeviceSlot,
@@ -68,7 +85,11 @@ pub struct WalletRecord {
     pub cake_linked: bool,
     #[serde(default)]
     pub sealed_phrase: Option<SealedPhrase>,
-    #[serde(default)]
+    /// Cake outputs seen during key-image sync. Kept out of `wallets.json`
+    /// (SFT-8768): it is a rebuildable cache that grows with every output, so
+    /// it lives in its own file (see [`encode_output_cache`]). Still read from
+    /// older books so it can be migrated.
+    #[serde(default, skip_serializing)]
     pub synced_outputs: BTreeMap<u32, OutEntry>,
 }
 
@@ -438,7 +459,15 @@ impl WalletBook {
 }
 
 pub fn to_json(book: &WalletBook) -> Result<String> {
-    serde_json::to_string_pretty(book).map_err(|e| Error::Parse(format!("wallets serialize: {e}")))
+    let json = serde_json::to_string_pretty(book)
+        .map_err(|e| Error::Parse(format!("wallets serialize: {e}")))?;
+    if json.len() > WALLET_BOOK_MAX_BYTES {
+        return Err(Error::Unsupported(format!(
+            "wallet list is {} bytes, over the {WALLET_BOOK_MAX_BYTES}-byte limit",
+            json.len()
+        )));
+    }
+    Ok(json)
 }
 
 pub fn from_json(s: &str, default_restore_height: u64) -> Result<WalletBook> {
@@ -446,6 +475,200 @@ pub fn from_json(s: &str, default_restore_height: u64) -> Result<WalletBook> {
         serde_json::from_str(s).map_err(|e| Error::Parse(format!("wallets deserialize: {e}")))?;
     book.normalize(default_restore_height);
     Ok(book)
+}
+
+/// Stream-parse a wallet book, reading at most [`WALLET_BOOK_READ_MAX_BYTES`].
+/// A larger file is an error, never an empty book: the caller must not
+/// overwrite a book it could not read.
+pub fn from_reader<R: std::io::Read>(reader: R, default_restore_height: u64) -> Result<WalletBook> {
+    use std::io::Read;
+    let mut limited = std::io::BufReader::with_capacity(16 * 1024, reader)
+        .take(WALLET_BOOK_READ_MAX_BYTES as u64 + 1);
+    let mut de = serde_json::Deserializer::from_reader(&mut limited);
+    let mut book = WalletBook::deserialize(&mut de)
+        .map_err(|e| Error::Parse(format!("wallets deserialize: {e}")))?;
+    de.end()
+        .map_err(|e| Error::Parse(format!("wallets deserialize: {e}")))?;
+    drop(de);
+    if limited.limit() == 0 {
+        return Err(Error::Parse(format!(
+            "wallet list is over the {WALLET_BOOK_READ_MAX_BYTES}-byte read limit"
+        )));
+    }
+    book.normalize(default_restore_height);
+    Ok(book)
+}
+
+/// True if any record still carries an output cache read from a pre-SFT-8768
+/// book, which must be written to the separate cache before the book is saved.
+pub fn has_inline_output_cache(book: &WalletBook) -> bool {
+    book.records.iter().any(|r| !r.synced_outputs.is_empty())
+}
+
+/// Encode every wallet's synced-output cache into one compact binary file.
+///
+/// Layout: magic(8) | wallet_count u16 | per wallet: id_len u8, id, entry_count
+/// u32, entries. Entry: index u32, pubkey 32, tx_pubkey 32, internal_idx u64,
+/// major u32, minor u32, additional_count u16, additional 32 each. Integers are
+/// little-endian.
+///
+/// The file never exceeds [`OUTPUT_CACHE_MAX_BYTES`]: the wallet named by
+/// `priority_id` goes first, and any wallet that would not fit is left out. The
+/// cache is rebuildable (Cake can resend all outputs), so leaving a wallet out
+/// only costs a fuller sync next time.
+pub fn encode_output_cache(book: &WalletBook, priority_id: Option<&str>) -> Vec<u8> {
+    let mut order: Vec<&WalletRecord> = Vec::with_capacity(book.records.len());
+    if let Some(id) = priority_id {
+        order.extend(book.records.iter().filter(|r| r.id == id));
+    }
+    order.extend(
+        book.records
+            .iter()
+            .filter(|r| Some(r.id.as_str()) != priority_id),
+    );
+
+    let mut blocks: Vec<Vec<u8>> = Vec::new();
+    let mut total = OUTPUT_CACHE_MAGIC.len() + 2;
+    for record in order {
+        if record.synced_outputs.is_empty()
+            || record.id.len() > u8::MAX as usize
+            || record.synced_outputs.len() > MAX_SYNCED_OUTPUTS
+        {
+            continue;
+        }
+        let mut block = Vec::new();
+        block.push(record.id.len() as u8);
+        block.extend_from_slice(record.id.as_bytes());
+        block.extend_from_slice(&(record.synced_outputs.len() as u32).to_le_bytes());
+        let mut fits = true;
+        for (index, entry) in &record.synced_outputs {
+            if entry.additional.len() > MAX_ADDITIONAL_KEYS {
+                fits = false;
+                break;
+            }
+            block.extend_from_slice(&index.to_le_bytes());
+            block.extend_from_slice(&entry.pubkey);
+            block.extend_from_slice(&entry.tx_pubkey);
+            block.extend_from_slice(&entry.internal_idx.to_le_bytes());
+            block.extend_from_slice(&entry.major.to_le_bytes());
+            block.extend_from_slice(&entry.minor.to_le_bytes());
+            block.extend_from_slice(&(entry.additional.len() as u16).to_le_bytes());
+            for key in &entry.additional {
+                block.extend_from_slice(key);
+            }
+            if total + block.len() > OUTPUT_CACHE_MAX_BYTES {
+                fits = false;
+                break;
+            }
+        }
+        if fits && total + block.len() <= OUTPUT_CACHE_MAX_BYTES {
+            total += block.len();
+            blocks.push(block);
+        }
+    }
+
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(OUTPUT_CACHE_MAGIC);
+    out.extend_from_slice(&(blocks.len() as u16).to_le_bytes());
+    for block in blocks {
+        out.extend_from_slice(&block);
+    }
+    out
+}
+
+/// Load a cache written by [`encode_output_cache`] into the matching records.
+/// Records that already hold outputs (migrated from an older book) keep them;
+/// cache entries for wallets no longer in the book are dropped. A malformed or
+/// oversized cache is an error and changes nothing.
+pub fn apply_output_cache(book: &mut WalletBook, bytes: &[u8]) -> Result<()> {
+    fn take<'a>(b: &'a [u8], p: &mut usize, n: usize) -> Result<&'a [u8]> {
+        let end = p
+            .checked_add(n)
+            .filter(|end| *end <= b.len())
+            .ok_or_else(|| Error::Parse("output cache is truncated".into()))?;
+        let out = &b[*p..end];
+        *p = end;
+        Ok(out)
+    }
+    fn u16_at(b: &[u8], p: &mut usize) -> Result<u16> {
+        Ok(u16::from_le_bytes(
+            take(b, p, 2)?.try_into().expect("2 bytes"),
+        ))
+    }
+    fn u32_at(b: &[u8], p: &mut usize) -> Result<u32> {
+        Ok(u32::from_le_bytes(
+            take(b, p, 4)?.try_into().expect("4 bytes"),
+        ))
+    }
+    fn u64_at(b: &[u8], p: &mut usize) -> Result<u64> {
+        Ok(u64::from_le_bytes(
+            take(b, p, 8)?.try_into().expect("8 bytes"),
+        ))
+    }
+    fn key_at(b: &[u8], p: &mut usize) -> Result<[u8; 32]> {
+        Ok(take(b, p, 32)?.try_into().expect("32 bytes"))
+    }
+
+    if bytes.len() > OUTPUT_CACHE_MAX_BYTES {
+        return Err(Error::Parse("output cache is too large".into()));
+    }
+    let mut p = 0usize;
+    if take(bytes, &mut p, OUTPUT_CACHE_MAGIC.len())? != OUTPUT_CACHE_MAGIC {
+        return Err(Error::Parse("output cache has an unknown format".into()));
+    }
+    let wallets = u16_at(bytes, &mut p)? as usize;
+    let mut decoded: Vec<(String, BTreeMap<u32, OutEntry>)> =
+        Vec::with_capacity(wallets.min(MAX_WALLETS));
+    for _ in 0..wallets {
+        let id_len = take(bytes, &mut p, 1)?[0] as usize;
+        let id = std::str::from_utf8(take(bytes, &mut p, id_len)?)
+            .map_err(|_| Error::Parse("output cache wallet id is not UTF-8".into()))?
+            .to_string();
+        let count = u32_at(bytes, &mut p)? as usize;
+        if count > MAX_SYNCED_OUTPUTS {
+            return Err(Error::Parse("output cache has too many outputs".into()));
+        }
+        let mut outputs = BTreeMap::new();
+        for _ in 0..count {
+            let index = u32_at(bytes, &mut p)?;
+            let pubkey = key_at(bytes, &mut p)?;
+            let tx_pubkey = key_at(bytes, &mut p)?;
+            let internal_idx = u64_at(bytes, &mut p)?;
+            let major = u32_at(bytes, &mut p)?;
+            let minor = u32_at(bytes, &mut p)?;
+            let additional_count = u16_at(bytes, &mut p)? as usize;
+            if additional_count > MAX_ADDITIONAL_KEYS {
+                return Err(Error::Parse("output cache entry is malformed".into()));
+            }
+            let mut additional = Vec::with_capacity(additional_count);
+            for _ in 0..additional_count {
+                additional.push(key_at(bytes, &mut p)?);
+            }
+            outputs.insert(
+                index,
+                OutEntry {
+                    pubkey,
+                    tx_pubkey,
+                    additional,
+                    internal_idx,
+                    major,
+                    minor,
+                },
+            );
+        }
+        decoded.push((id, outputs));
+    }
+    if p != bytes.len() {
+        return Err(Error::Parse("output cache has trailing data".into()));
+    }
+    for (id, outputs) in decoded {
+        if let Some(record) = book.records.iter_mut().find(|r| r.id == id) {
+            if record.synced_outputs.is_empty() {
+                record.synced_outputs = outputs;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn slot_seed(app_seed: &[u8; 32], slot: u32) -> [u8; 32] {
@@ -846,8 +1069,12 @@ mod tests {
             },
         );
 
+        // The outputs travel in their own cache file, not in wallets.json.
         let json = to_json(&book).unwrap();
-        let restored = from_json(&json, 123).unwrap();
+        let cache = encode_output_cache(&book, None);
+        let mut restored = from_json(&json, 123).unwrap();
+        assert!(restored.records[0].synced_outputs.is_empty());
+        apply_output_cache(&mut restored, &cache).unwrap();
         let entry = restored.records[0].synced_outputs.get(&0).unwrap();
 
         assert_eq!(entry.pubkey, [1; 32]);
@@ -856,6 +1083,151 @@ mod tests {
         assert_eq!(entry.internal_idx, 4);
         assert_eq!(entry.major, 5);
         assert_eq!(entry.minor, 6);
+    }
+
+    fn out_entry(i: u32, additional: usize) -> OutEntry {
+        let b = (i % 251) as u8;
+        OutEntry {
+            pubkey: [b; 32],
+            tx_pubkey: [b.wrapping_add(1); 32],
+            additional: vec![[b.wrapping_add(2); 32]; additional],
+            internal_idx: i as u64,
+            major: 0,
+            minor: i % 7,
+        }
+    }
+
+    /// Slot 0 plus an imported Polyseed, both with `n` synced outputs.
+    fn book_with_import_and_outputs(n: u32) -> (WalletBook, String) {
+        let phrase = crate::monero::polyseed::seed_words(&DEV_SEED);
+        let mut book = WalletBook::new(123);
+        let imported_id = book.import_seed(&DEV_SEED, &phrase, 0).unwrap().id.clone();
+        for record in &mut book.records {
+            for i in 0..n {
+                record.synced_outputs.insert(i, out_entry(i, 1));
+            }
+        }
+        (book, imported_id)
+    }
+
+    /// SFT-8768 regression: a wallet that has synced many Cake outputs used to
+    /// push wallets.json past the 64 KiB read cap, after which the next launch
+    /// loaded an empty book and the next save wiped every imported seed.
+    #[test]
+    fn many_synced_outputs_keep_imported_seeds() {
+        let (book, imported_id) = book_with_import_and_outputs(MAX_SYNCED_OUTPUTS as u32);
+
+        let json = to_json(&book).unwrap();
+        assert!(
+            json.len() <= WALLET_BOOK_MAX_BYTES,
+            "book is {} bytes",
+            json.len()
+        );
+        assert!(!json.contains("synced_outputs"));
+
+        let cache = encode_output_cache(&book, None);
+        assert!(cache.len() <= OUTPUT_CACHE_MAX_BYTES);
+
+        let mut restored = from_reader(json.as_bytes(), 123).unwrap();
+        let imported = restored
+            .records
+            .iter()
+            .find(|r| r.id == imported_id)
+            .unwrap();
+        assert!(imported.sealed_phrase.is_some());
+        assert!(imported.keys(&DEV_SEED).is_ok());
+
+        apply_output_cache(&mut restored, &cache).unwrap();
+        for (a, b) in book.records.iter().zip(&restored.records) {
+            assert_eq!(a.synced_outputs, b.synced_outputs);
+        }
+    }
+
+    /// A book written before SFT-8768 (output cache inline, pretty-printed, well
+    /// over 64 KiB) must still load with its seeds, and be flagged for migration.
+    #[test]
+    fn legacy_book_over_64_kib_still_loads() {
+        let (book, imported_id) = book_with_import_and_outputs(200);
+        let mut value: serde_json::Value = serde_json::from_str(&to_json(&book).unwrap()).unwrap();
+        for (record, source) in value["records"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(&book.records)
+        {
+            record["synced_outputs"] = serde_json::to_value(&source.synced_outputs).unwrap();
+        }
+        let legacy = serde_json::to_string_pretty(&value).unwrap();
+        assert!(
+            legacy.len() > 64 * 1024,
+            "legacy book is only {} bytes",
+            legacy.len()
+        );
+
+        let loaded = from_reader(legacy.as_bytes(), 123).unwrap();
+        assert!(has_inline_output_cache(&loaded));
+        let imported = loaded.records.iter().find(|r| r.id == imported_id).unwrap();
+        assert!(imported.keys(&DEV_SEED).is_ok());
+        assert_eq!(imported.synced_outputs.len(), 200);
+
+        // Rewritten in the new layout it fits the write budget again.
+        assert!(to_json(&loaded).unwrap().len() <= WALLET_BOOK_MAX_BYTES);
+    }
+
+    /// Unreadable books are errors, never an empty book the caller might save.
+    #[test]
+    fn unreadable_book_is_an_error_not_an_empty_book() {
+        let json = to_json(&WalletBook::new(123)).unwrap();
+        assert!(from_reader(&json.as_bytes()[..json.len() / 2], 123).is_err());
+        assert!(from_reader(&b"not json"[..], 123).is_err());
+
+        // Past the read limit (streamed, so the test does not buffer it).
+        use std::io::Read;
+        let huge = Read::chain(
+            std::io::repeat(b' ').take(WALLET_BOOK_READ_MAX_BYTES as u64),
+            json.as_bytes(),
+        );
+        assert!(from_reader(huge, 123).is_err());
+    }
+
+    #[test]
+    fn oversized_book_is_never_written() {
+        let mut book = WalletBook::new(123);
+        book.records[0].label = "x".repeat(WALLET_BOOK_MAX_BYTES);
+        assert!(to_json(&book).is_err());
+    }
+
+    #[test]
+    fn output_cache_stays_within_budget_and_keeps_the_syncing_wallet() {
+        let mut book = WalletBook::new(123);
+        book.add_device_slot(123).unwrap();
+        // Two full wallets with extra keys do not both fit in the budget.
+        for record in &mut book.records {
+            for i in 0..MAX_SYNCED_OUTPUTS as u32 {
+                record.synced_outputs.insert(i, out_entry(i, 2));
+            }
+        }
+        let cache = encode_output_cache(&book, Some("slot-1"));
+        assert!(cache.len() <= OUTPUT_CACHE_MAX_BYTES);
+
+        let mut restored = WalletBook::new(123);
+        restored.add_device_slot(123).unwrap();
+        apply_output_cache(&mut restored, &cache).unwrap();
+        assert_eq!(
+            restored.records[1].synced_outputs,
+            book.records[1].synced_outputs
+        );
+        assert!(restored.records[0].synced_outputs.is_empty());
+    }
+
+    #[test]
+    fn corrupt_output_cache_changes_nothing() {
+        let (book, _) = book_with_import_and_outputs(10);
+        let cache = encode_output_cache(&book, None);
+        let mut fresh = from_json(&to_json(&book).unwrap(), 123).unwrap();
+        assert!(apply_output_cache(&mut fresh, &cache[..cache.len() - 1]).is_err());
+        assert!(apply_output_cache(&mut fresh, b"garbage").is_err());
+        assert!(fresh.records.iter().all(|r| r.synced_outputs.is_empty()));
     }
 
     #[test]
