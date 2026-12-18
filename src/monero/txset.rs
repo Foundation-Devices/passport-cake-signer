@@ -16,7 +16,7 @@
 
 use std::{collections::HashMap, sync::Mutex};
 
-use super::{Error, Network, Result, TxSummary};
+use super::{Error, Network, Recipient, Result, TxSummary};
 
 const MAX_VECTOR_ITEMS: usize = 256;
 const MAX_SELECTED_TRANSFERS: usize = 4_096;
@@ -84,41 +84,32 @@ impl UnsignedTxSet {
                 "no destinations found in unsigned tx set".into(),
             ));
         }
-        let sent: u64 = recipients.iter().map(|d| d.amount).sum();
+        // Every address shown on the review screen is derived on the device from
+        // the exact keys the signer will pay. Cake's `original` display string
+        // is never shown: if it is present it must match, or the set is refused.
+        let recipients = verified_recipients(&recipients, network)?;
+        let sent = recipients
+            .iter()
+            .try_fold(0u64, |acc, r| acc.checked_add(r.amount_atomic))
+            .ok_or_else(|| Error::Parse("recipient amounts overflow".into()))?;
         let change = change_amount(&pt, spend_pub);
         let total_in: u64 = parse_sources(&pt)
             .map(|s| s.iter().map(|x| x.amount).sum())
             .unwrap_or(0);
         let fee = total_in.saturating_sub(sent.saturating_add(change));
-        // Display the address Cake/wallet2 carried in `original` when present
-        // (covers integrated addresses too). If a fixture omits it, synthesize
-        // from the structural keys and the destination type bit.
-        let addrs: Vec<String> = recipients
-            .iter()
-            .map(|d| {
-                if !d.original.is_empty() {
-                    d.original.clone()
-                } else if d.is_subaddress {
-                    super::address::subaddress_address(network, &d.spend_pub, &d.view_pub)
-                } else {
-                    super::address::primary_address(network, &d.spend_pub, &d.view_pub)
-                }
-            })
-            .collect();
-        let destination_amounts_atomic = recipients.iter().map(|d| d.amount).collect();
+        let output_count = recipients.len() + if change > 0 { 1 } else { 0 };
         let summary = TxSummary {
             network,
             amount_atomic: sent,
             change_atomic: change,
             fee_atomic: fee,
-            destinations: addrs,
-            destination_amounts_atomic,
+            recipients,
             subaddr_account: spans.subaddr_account,
             subaddr_indices: spans.subaddr_indices,
             // On-chain outputs = recipients + the change output (when there is change).
             // wallet2 always emits a change output unless change is exactly 0, so a
             // normal send shows 2 here (one to the recipient, one back to us).
-            output_count: recipients.len() + if change > 0 { 1 } else { 0 },
+            output_count,
         };
         Ok(Self { network, summary })
     }
@@ -659,6 +650,54 @@ pub fn parse_dest_entries(pt: &[u8], span: (usize, usize)) -> Option<Vec<DestEnt
     Some(out)
 }
 
+/// Turn parsed `dests` into the recipients the user reviews (SFT-8768).
+///
+/// The signer pays `spend_pub`/`view_pub`, so the address shown must be built
+/// from those keys on the device. wallet2's `original` string is free text
+/// written by the phone: a compromised Cake could put the user's intended
+/// address there while the keys pay someone else. It is therefore never
+/// displayed; when it is present it must equal the derived address, or the
+/// whole tx set is rejected. Integrated addresses (which the signer cannot pay
+/// with their payment ID) and keys that are not valid points are rejected too.
+pub fn verified_recipients(dests: &[DestEntry], network: Network) -> Result<Vec<Recipient>> {
+    use curve25519_dalek::edwards::CompressedEdwardsY;
+
+    let mut out = Vec::with_capacity(dests.len());
+    for (i, d) in dests.iter().enumerate() {
+        let n = i + 1;
+        if d.is_integrated {
+            return Err(Error::Unsupported(format!(
+                "recipient {n} is an integrated address, which this signer cannot pay"
+            )));
+        }
+        if CompressedEdwardsY(d.spend_pub).decompress().is_none()
+            || CompressedEdwardsY(d.view_pub).decompress().is_none()
+        {
+            return Err(Error::Parse(format!(
+                "recipient {n} keys are not valid Monero public keys"
+            )));
+        }
+        let address = if d.is_subaddress {
+            super::address::subaddress_address(network, &d.spend_pub, &d.view_pub)
+        } else {
+            super::address::primary_address(network, &d.spend_pub, &d.view_pub)
+        };
+        if !d.original.is_empty() && d.original != address {
+            return Err(Error::Parse(format!(
+                "recipient {n} address shown by the wallet does not match the keys being paid"
+            )));
+        }
+        out.push(Recipient {
+            address,
+            amount_atomic: d.amount,
+            spend_pub: d.spend_pub,
+            view_pub: d.view_pub,
+            is_subaddress: d.is_subaddress,
+        });
+    }
+    Ok(out)
+}
+
 /// Encode a wallet2 key-image export blob for the watch-only wallet. Not yet
 /// wired (the signed_tx_set already marks inputs spent via `selected_transfers`,
 /// so key-image export is only needed for incremental refresh). TODO.
@@ -695,5 +734,219 @@ mod cryptonight_tests {
             let got = cuprate_cryptonight::cryptonight_hash_v0(&hex::decode(input).unwrap());
             assert_eq!(hex::encode(got), expected, "input {input}");
         }
+    }
+}
+
+/// SFT-8768: the review screen must show the address the signer actually pays.
+#[cfg(test)]
+mod review_integrity_tests {
+    use super::*;
+    use crate::monero::keys::MoneroKeys;
+    use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
+
+    const DEMO_UNSIGNED: &[u8] = include_bytes!("../../resources/demo_unsigned_monero_tx");
+
+    /// Keys matching the stagenet fixture (see `signer::port_tests`).
+    fn fixture_keys() -> MoneroKeys {
+        let spend_secret = Scalar::from_bytes_mod_order([0x11u8; 32]);
+        let view_secret =
+            Scalar::from_bytes_mod_order(crate::monero::keccak256(spend_secret.as_bytes()));
+        MoneroKeys {
+            spend_secret,
+            view_secret,
+        }
+    }
+
+    fn point(n: u64) -> [u8; 32] {
+        EdwardsPoint::mul_base(&Scalar::from(n))
+            .compress()
+            .to_bytes()
+    }
+
+    fn dest(original: String, spend: [u8; 32], view: [u8; 32]) -> DestEntry {
+        DestEntry {
+            amount: 1_000,
+            spend_pub: spend,
+            view_pub: view,
+            is_subaddress: false,
+            is_integrated: false,
+            original,
+        }
+    }
+
+    /// Re-encrypt a plaintext tx set exactly as the phone would.
+    fn reframe(pt: &[u8], keys: &MoneroKeys) -> Vec<u8> {
+        let version = DEMO_UNSIGNED[MAGIC_UNSIGNED.len()];
+        encrypt_tx_set(
+            pt,
+            &keys.view_secret_bytes(),
+            &keys.public_view(),
+            MAGIC_UNSIGNED,
+            version,
+            [7u8; 8],
+        )
+    }
+
+    #[test]
+    fn recipient_address_is_derived_from_the_paid_keys() {
+        let (spend, view) = (point(3), point(5));
+        let derived = crate::monero::address::primary_address(Network::Stagenet, &spend, &view);
+
+        // No display string: the derived address is shown.
+        let r =
+            verified_recipients(&[dest(String::new(), spend, view)], Network::Stagenet).unwrap();
+        assert_eq!(r[0].address, derived);
+        assert_eq!(r[0].amount_atomic, 1_000);
+
+        // A matching display string is accepted.
+        let r =
+            verified_recipients(&[dest(derived.clone(), spend, view)], Network::Stagenet).unwrap();
+        assert_eq!(r[0].address, derived);
+
+        // Subaddress keys derive the subaddress form.
+        let mut sub = dest(String::new(), spend, view);
+        sub.is_subaddress = true;
+        let r = verified_recipients(&[sub], Network::Stagenet).unwrap();
+        assert_eq!(
+            r[0].address,
+            crate::monero::address::subaddress_address(Network::Stagenet, &spend, &view)
+        );
+    }
+
+    #[test]
+    fn display_string_that_differs_from_the_paid_keys_is_rejected() {
+        // The user expects to pay `expected`; the keys pay someone else.
+        let expected =
+            crate::monero::address::primary_address(Network::Stagenet, &point(3), &point(5));
+        let spoofed = dest(expected, point(7), point(9));
+        assert!(verified_recipients(&[spoofed], Network::Stagenet).is_err());
+
+        // Same keys, address for another network: also a mismatch.
+        let mainnet =
+            crate::monero::address::primary_address(Network::Mainnet, &point(3), &point(5));
+        assert!(
+            verified_recipients(&[dest(mainnet, point(3), point(5))], Network::Stagenet).is_err()
+        );
+    }
+
+    #[test]
+    fn integrated_and_invalid_point_recipients_are_rejected() {
+        let mut integrated = dest(String::new(), point(3), point(5));
+        integrated.is_integrated = true;
+        assert!(verified_recipients(&[integrated], Network::Stagenet).is_err());
+
+        // y = 2 is not on the curve.
+        let mut bad = [0u8; 32];
+        bad[0] = 2;
+        assert!(curve25519_dalek::edwards::CompressedEdwardsY(bad)
+            .decompress()
+            .is_none());
+        assert!(
+            verified_recipients(&[dest(String::new(), bad, point(5))], Network::Stagenet).is_err()
+        );
+        assert!(
+            verified_recipients(&[dest(String::new(), point(3), bad)], Network::Stagenet).is_err()
+        );
+    }
+
+    /// End to end on the real stagenet fixture: swap the keys a recipient is
+    /// paid to while leaving wallet2's display string alone. Neither the review
+    /// parse nor the signer may accept it.
+    #[test]
+    fn spoofed_fixture_is_rejected_by_review_and_signer() {
+        let keys = fixture_keys();
+        let pt = decrypt(DEMO_UNSIGNED, &keys.view_secret_bytes()).unwrap();
+        let spans = parse_construction_data(&pt).unwrap();
+        let dests = parse_dest_entries(&pt, spans.dests).unwrap();
+        assert!(!dests.is_empty());
+
+        // Untampered: every shown address is the one derived from the paid keys.
+        let set = UnsignedTxSet::parse(
+            DEMO_UNSIGNED,
+            &keys.view_secret_bytes(),
+            &keys.public_spend(),
+            Network::Stagenet,
+        )
+        .unwrap();
+        for (shown, d) in set.summary().recipients.iter().zip(&dests) {
+            let derived = if d.is_subaddress {
+                crate::monero::address::subaddress_address(
+                    Network::Stagenet,
+                    &d.spend_pub,
+                    &d.view_pub,
+                )
+            } else {
+                crate::monero::address::primary_address(
+                    Network::Stagenet,
+                    &d.spend_pub,
+                    &d.view_pub,
+                )
+            };
+            assert_eq!(shown.address, derived);
+            assert_eq!(shown.amount_atomic, d.amount);
+        }
+
+        // Give the first recipient a display string for the address the user
+        // expects, and point its keys somewhere else.
+        let expected = set.summary().recipients[0].address.clone();
+        let mut tampered = Vec::new();
+        let mut p = spans.dests.0;
+        let n = read_varint(&pt, &mut p).unwrap();
+        assert!(n >= 1);
+        let entry_start = p;
+        let ol = read_varint(&pt, &mut p).unwrap() as usize;
+        let rest_start = p + ol; // amount varint + keys + flags + later entries
+        tampered.extend_from_slice(&pt[..entry_start]);
+        let mut len_buf = Vec::new();
+        let mut v = expected.len() as u64;
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                len_buf.push(b);
+                break;
+            }
+            len_buf.push(b | 0x80);
+        }
+        tampered.extend_from_slice(&len_buf);
+        tampered.extend_from_slice(expected.as_bytes());
+        let mut q = rest_start;
+        read_varint(&pt, &mut q).unwrap(); // amount
+        tampered.extend_from_slice(&pt[rest_start..q]);
+        tampered.extend_from_slice(&point(7)); // attacker spend key
+        tampered.extend_from_slice(&point(9)); // attacker view key
+        tampered.extend_from_slice(&pt[q + 64..]);
+
+        // Sanity: the tampered set still parses structurally, with the swap in place.
+        let t_spans = parse_construction_data(&tampered).expect("tampered set still parses");
+        let t_dests = parse_dest_entries(&tampered, t_spans.dests).unwrap();
+        assert_eq!(t_dests[0].original, expected);
+        assert_eq!(t_dests[0].spend_pub, point(7));
+
+        let file = reframe(&tampered, &keys);
+        assert!(UnsignedTxSet::parse(
+            &file,
+            &keys.view_secret_bytes(),
+            &keys.public_spend(),
+            Network::Stagenet,
+        )
+        .is_err());
+        assert!(crate::monero::signer::build_signed_tx_set(
+            &file,
+            &keys,
+            Network::Stagenet,
+            20_000
+        )
+        .is_err());
+
+        // Control: the untampered plaintext, reframed the same way, still signs.
+        let control = reframe(&pt, &keys);
+        assert!(UnsignedTxSet::parse(
+            &control,
+            &keys.view_secret_bytes(),
+            &keys.public_spend(),
+            Network::Stagenet,
+        )
+        .is_ok());
     }
 }

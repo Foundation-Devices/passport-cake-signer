@@ -142,10 +142,9 @@ pub struct TxSummary {
     /// in the unsigned set; 0 until the source walk lands (the signer re-derives
     /// it authoritatively).
     pub fee_atomic: u64,
-    /// Real recipient destination addresses (base58); change is separate.
-    pub destinations: Vec<String>,
-    /// Per-recipient amounts matching `destinations`.
-    pub destination_amounts_atomic: Vec<u64>,
+    /// Real recipients (change is separate), each with the address derived on
+    /// the device from the keys the signer pays and that recipient's amount.
+    pub recipients: Vec<Recipient>,
     /// Cake/wallet2 account the spend is being constructed from.
     pub subaddr_account: u32,
     /// Cake/wallet2 minor indices selected for the spend. Prime displays and
@@ -153,6 +152,46 @@ pub struct TxSummary {
     pub subaddr_indices: Vec<u32>,
     /// Number of transaction outputs (sends + change).
     pub output_count: usize,
+}
+
+/// One payment in an unsigned transaction, as the device will sign it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recipient {
+    /// Base58 address built on the device from `spend_pub`/`view_pub`. Never
+    /// the phone-supplied display string (SFT-8768).
+    pub address: String,
+    pub amount_atomic: u64,
+    pub spend_pub: [u8; 32],
+    pub view_pub: [u8; 32],
+    pub is_subaddress: bool,
+}
+
+/// One page of the recipient review: every recipient gets its own page with
+/// its own amount, so a multi-recipient split cannot change unseen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRecipient {
+    /// "Recipient i of N".
+    pub heading: String,
+    /// This recipient's amount, formatted in XMR.
+    pub amount_xmr: String,
+    /// Full address derived on the device.
+    pub address: String,
+}
+
+impl TxSummary {
+    /// The recipient review pages, in transaction order.
+    pub fn review_recipients(&self) -> Vec<ReviewRecipient> {
+        let total = self.recipients.len();
+        self.recipients
+            .iter()
+            .enumerate()
+            .map(|(i, r)| ReviewRecipient {
+                heading: format!("Recipient {} of {total}", i + 1),
+                amount_xmr: format_xmr(r.amount_atomic),
+                address: r.address.clone(),
+            })
+            .collect()
+    }
 }
 
 /// Format atomic units (1 XMR = 1e12 atomic) as a trimmed decimal string.
@@ -178,5 +217,50 @@ mod tests {
         assert_eq!(format_xmr(1_000_000_000_000), "1");
         assert_eq!(format_xmr(1_500_000_000_000), "1.5");
         assert_eq!(format_xmr(123_456_789), "0.000123456789");
+    }
+
+    fn recipient(address: &str, amount_atomic: u64) -> Recipient {
+        Recipient {
+            address: address.into(),
+            amount_atomic,
+            spend_pub: [0; 32],
+            view_pub: [0; 32],
+            is_subaddress: false,
+        }
+    }
+
+    /// SFT-8768: a multi-recipient split must show each recipient's own amount
+    /// on its own page, not only the total.
+    #[test]
+    fn review_shows_every_recipient_with_its_own_amount() {
+        let summary = TxSummary {
+            network: Network::Stagenet,
+            amount_atomic: 3_250_000_000_000,
+            change_atomic: 0,
+            fee_atomic: 0,
+            recipients: vec![
+                recipient("5Alice", 250_000_000_000),
+                recipient("5Bob", 3_000_000_000_000),
+            ],
+            subaddr_account: 0,
+            subaddr_indices: vec![0],
+            output_count: 2,
+        };
+        let pages = summary.review_recipients();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].heading, "Recipient 1 of 2");
+        assert_eq!(pages[0].amount_xmr, "0.25");
+        assert_eq!(pages[0].address, "5Alice");
+        assert_eq!(pages[1].heading, "Recipient 2 of 2");
+        assert_eq!(pages[1].amount_xmr, "3");
+        assert_eq!(pages[1].address, "5Bob");
+
+        // Moving value between recipients changes what is shown, even though
+        // the total stays the same.
+        let mut moved = summary.clone();
+        moved.recipients[0].amount_atomic = 3_000_000_000_000;
+        moved.recipients[1].amount_atomic = 250_000_000_000;
+        assert_eq!(moved.amount_atomic, summary.amount_atomic);
+        assert_ne!(moved.review_recipients(), pages);
     }
 }

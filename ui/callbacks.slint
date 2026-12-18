@@ -148,7 +148,9 @@ export global Callbacks {
     in-out property <string> fee-xmr;               // network fee, formatted ("—" until computed)
     in-out property <string> dest-address;          // recipient, truncated
     in-out property <[string]> dest-addresses;      // full recipient addresses
-    in-out property <[string]> dest-address-labels; // recipient amount + truncated address
+    in-out property <[string]> dest-address-labels; // truncated recipient addresses
+    in-out property <[string]> dest-amounts;        // per-recipient amount, formatted, matching dest-addresses
+    in-out property <[string]> dest-headings;       // "Recipient i of N", matching dest-addresses
     in-out property <string> tx-account-info;       // Cake account/subaddress metadata
     in-out property <int>    output-count;
     in-out property <bool>   tx-loading;            // true while the unsigned tx parser is working

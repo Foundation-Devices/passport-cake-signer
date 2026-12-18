@@ -236,18 +236,20 @@ mod imp {
         use monero_wallet::address::AddressType;
 
         let dests = parse_dest_entries(&pt, spans.dests).ok_or(SignError::Parse("dests"))?;
+        // Same checks as the review screen (SFT-8768): integrated addresses,
+        // invalid points and a display string that disagrees with the keys
+        // being paid all stop signing, so nothing the user did not see is paid.
+        let recipients = crate::monero::txset::verified_recipients(&dests, network)
+            .map_err(|_| SignError::Parse("recipient failed the on-device address check"))?;
         let mut payments: Vec<(MoneroAddress, u64)> = Vec::new();
-        for d in &dests {
-            if d.is_integrated {
-                return Err(SignError::Parse("integrated address destination"));
-            }
-            let spend_pt = curve25519_dalek::edwards::CompressedEdwardsY(d.spend_pub)
+        for r in &recipients {
+            let spend_pt = curve25519_dalek::edwards::CompressedEdwardsY(r.spend_pub)
                 .decompress()
                 .ok_or(SignError::Parse("dest spend point"))?;
-            let view_pt = curve25519_dalek::edwards::CompressedEdwardsY(d.view_pub)
+            let view_pt = curve25519_dalek::edwards::CompressedEdwardsY(r.view_pub)
                 .decompress()
                 .ok_or(SignError::Parse("dest view point"))?;
-            let kind = if d.is_subaddress {
+            let kind = if r.is_subaddress {
                 AddressType::Subaddress
             } else {
                 AddressType::Legacy
@@ -258,7 +260,7 @@ mod imp {
                 SeraiPoint::from(spend_pt),
                 SeraiPoint::from(view_pt),
             );
-            payments.push((addr, d.amount));
+            payments.push((addr, r.amount_atomic));
         }
         if payments.is_empty() {
             return Err(SignError::Parse("no destination"));
@@ -453,7 +455,8 @@ mod port_tests {
         use curve25519_dalek::scalar::Scalar;
         let keys = fixture_keys();
         let view_secret = keys.view_secret_bytes();
-        let pt = crate::monero::txset::decrypt(DEMO_UNSIGNED, &view_secret).expect("decrypt fixture");
+        let pt =
+            crate::monero::txset::decrypt(DEMO_UNSIGNED, &view_secret).expect("decrypt fixture");
 
         let seed = super::imp::signing_seed(&keys, &pt);
         // Not the old, phone-computable derivation.

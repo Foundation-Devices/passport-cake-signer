@@ -238,8 +238,18 @@ component SigningSuccess inherits BasePage {
 export component ReviewPagePage inherits Rectangle {
     in property <ReviewPageProps> props;
     property <int> review-step: 0;
+    // Recipients are reviewed one page at a time, each with its own amount, and
+    // the details step is only reachable from the last one (SFT-8768).
+    property <int> recipient-index: 0;
+    property <int> recipient-count: Callbacks.dest-addresses.length;
     property <bool> observed-signed-ok: Callbacks.signed-ok;
+    property <bool> observed-tx-loaded: Callbacks.tx-loaded;
     background: Cake.background;
+
+    changed observed-tx-loaded => {
+        recipient-index = 0;
+        review-step = 0;
+    }
 
     changed observed-signed-ok => {
         if (observed-signed-ok && !Callbacks.tx-via-quantum-link) {
@@ -261,9 +271,19 @@ export component ReviewPagePage inherits Rectangle {
                         spacing: Size.sz2;
 
                         TextSm {
-                            text: "Step 1 of 2 - Recipients";
+                            text: recipient-count > 0
+                                ? "Step 1 of 2 - " + Callbacks.dest-headings[recipient-index]
+                                : "Step 1 of 2 - Recipients";
                             color: Cake.on-surface-dim;
                             horizontal-alignment: center;
+                        }
+
+                        if recipient-count > 1: TextSm {
+                            text: "This transaction pays " + recipient-count + " recipients, "
+                                + Callbacks.amount-xmr + " XMR in total. Check each one.";
+                            color: Cake.on-surface-soft;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
                         }
 
                         VerticalLayout {
@@ -282,7 +302,9 @@ export component ReviewPagePage inherits Rectangle {
                                 spacing: Size.sz2;
 
                                 HeadingXl {
-                                    text: Callbacks.amount-xmr;
+                                    text: recipient-count > 0
+                                        ? Callbacks.dest-amounts[recipient-index]
+                                        : Callbacks.amount-xmr;
                                     color: Cake.on-surface-strong;
                                     horizontal-stretch: 0;
                                     vertical-alignment: center;
@@ -297,9 +319,9 @@ export component ReviewPagePage inherits Rectangle {
                             }
                         }
 
-                        for recipient[index] in Callbacks.dest-addresses: AddressRow {
-                            label: index == 0 ? TR2.lookup(TrId.ReviewTo) : "Additional recipient";
-                            value: recipient;
+                        if recipient-count > 0: AddressRow {
+                            label: TR2.lookup(TrId.ReviewTo);
+                            value: Callbacks.dest-addresses[recipient-index];
                         }
 
                         CakeStatusBanner {
@@ -323,6 +345,7 @@ export component ReviewPagePage inherits Rectangle {
                             VerticalLayout {
                                 padding-top: Size.sz2;
                                 padding-bottom: Size.sz2;
+                                Row { label: "Total sending"; value: Callbacks.amount-xmr + " XMR"; }
                                 Row { label: TR2.lookup(TrId.ReviewChange);  value: Callbacks.change-xmr + " XMR"; }
                                 Row {
                                     label: TR2.lookup(TrId.ReviewFee);
@@ -354,7 +377,12 @@ export component ReviewPagePage inherits Rectangle {
                 padding-right: Size.sz6;
                 padding-bottom: Size.sz4;
 
-                if review-step == 0: CakeButton {
+                if review-step == 0 && recipient-index > 0: CakeButton {
+                    label: "Back";
+                    importance: Importance.normal;
+                    clicked => { recipient-index -= 1; }
+                }
+                if review-step == 0 && recipient-index == 0: CakeButton {
                     label: TR2.lookup(TrId.Cancel);
                     importance: Importance.normal;
                     clicked => {
@@ -369,9 +397,15 @@ export component ReviewPagePage inherits Rectangle {
                     loading: true;
                 }
                 if review-step == 0 && !Callbacks.tx-loading && Callbacks.tx-loaded && Callbacks.status-text == "": CakeButton {
-                    label: "Continue";
+                    label: recipient-index + 1 < recipient-count ? "Next recipient" : "Continue";
                     importance: Importance.primary;
-                    clicked => { review-step = 1; }
+                    clicked => {
+                        if (recipient-index + 1 < recipient-count) {
+                            recipient-index += 1;
+                        } else {
+                            review-step = 1;
+                        }
+                    }
                 }
                 if review-step == 0 && !Callbacks.tx-loading && (!Callbacks.tx-loaded || Callbacks.status-text != ""): CakeButton {
                     label: "Continue";
