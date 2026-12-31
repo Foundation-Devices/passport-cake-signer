@@ -88,12 +88,11 @@ const MAX_TXSET_QR_BYTES: usize = MAX_TXSET_BYTES as usize;
 const MAX_SEED_FILE_BYTES: u64 = 16_384;
 const MAX_SEED_TEXT_CHARS: usize = 4_096;
 const MAX_CACHED_OUTPUTS_PER_WALLET: usize = 8_192;
-const FEE_PER_WEIGHT: u64 = 20_000; // ≈ wallet2's fee; clears the network minimum
-                                    // Restore height embedded in the view-only pairing QR (mainnet). Conservatively
-                                    // set just BEFORE the wallet's Polyseed birthday (2026-01-01) so Cake's
-                                    // watch-only scan never starts after a deposit, while skipping the full
-                                    // from-genesis rescan. Underestimated on purpose: too low only costs scan time,
-                                    // too high would miss funds. (The 16-word Polyseed carries its own birthday.)
+// Restore height embedded in the view-only pairing QR (mainnet). Conservatively
+// set just BEFORE the wallet's Polyseed birthday (2026-01-01) so Cake's
+// watch-only scan never starts after a deposit, while skipping the full
+// from-genesis rescan. Underestimated on purpose: too low only costs scan time,
+// too high would miss funds. (The 16-word Polyseed carries its own birthday.)
 const PAIR_RESTORE_HEIGHT: u64 = 3_400_000;
 
 // File-exchange names for the Cake mobile watch-only wallet.
@@ -1080,9 +1079,8 @@ fn app_main(cx: AppContext, ui: AppWindow) {
                 std::thread::sleep(std::time::Duration::from_millis(120));
                 // Sign the wallet2 unsigned tx with serai (CLSAG + Bulletproof+) and
                 // package it as a wallet2 `signed_tx_set` — the exact file Cake loads
-                // via "Import signed transaction" → submit_transfer. FEE_PER_WEIGHT
-                // clears the network minimum (≈ the wallet2 fee).
-                let result = signer::build_signed_tx_set(&raw, &keys, network, FEE_PER_WEIGHT);
+                // via "Import signed transaction" → submit_transfer.
+                let result = signer::build_signed_tx_set(&raw, &keys, network);
                 queue_with_ui(move |ui| {
                     let mut st = state.lock().unwrap();
                     st.signing = false;
@@ -2281,9 +2279,7 @@ fn stage_ql_signing_request(
             let Ok(keys) = wallet.keys(&st.app_seed) else {
                 continue;
             };
-            let view_secret = keys.view_secret_bytes();
-            let spend_pub = keys.public_spend();
-            match txset::UnsignedTxSet::parse(&raw, &view_secret, &spend_pub, st.network) {
+            match txset::UnsignedTxSet::parse(&raw, &keys, st.network) {
                 Ok(unsigned) => {
                     if !wallet.cake_linked {
                         return Err(
@@ -2489,9 +2485,7 @@ fn prepare_unsigned_tx_for_wallet(
         (wallet, keys, st.network)
     };
 
-    let view_secret = active.1.view_secret_bytes();
-    let spend_pub = active.1.public_spend();
-    match txset::UnsignedTxSet::parse(&bytes, &view_secret, &spend_pub, active.2) {
+    match txset::UnsignedTxSet::parse(&bytes, &active.1, active.2) {
         Ok(unsigned) => {
             return store_loaded_unsigned_tx(
                 state,
@@ -2578,9 +2572,7 @@ fn find_matching_unsigned_tx_wallet(
         let Ok(keys) = wallet.keys(&app_seed) else {
             continue;
         };
-        let view_secret = keys.view_secret_bytes();
-        let spend_pub = keys.public_spend();
-        match txset::UnsignedTxSet::parse(bytes, &view_secret, &spend_pub, network) {
+        match txset::UnsignedTxSet::parse(bytes, &keys, network) {
             Ok(unsigned) => return WalletTxMatch::Other { wallet, unsigned },
             Err(e) if !is_wrong_wallet_tx_error(&e) => {
                 return WalletTxMatch::ParseError { wallet, error: e };
@@ -3493,13 +3485,7 @@ fn populate_review(ui: &AppWindow, s: &TxSummary) {
     let cb = ui.global::<Callbacks>();
     cb.set_amount_xmr(monero::format_xmr(s.amount_atomic).into());
     cb.set_change_xmr(monero::format_xmr(s.change_atomic).into());
-    // Fee is implicit and not yet computed (= inputs − outputs); show a dash
-    // rather than a misleading 0 until the source walk lands.
-    cb.set_fee_xmr(if s.fee_atomic == 0 {
-        "—".into()
-    } else {
-        monero::format_xmr(s.fee_atomic).into()
-    });
+    cb.set_fee_xmr(monero::format_xmr(s.fee_atomic).into());
     cb.set_output_count(s.output_count as i32);
     // One review page per recipient, each with its own amount (SFT-8768). The
     // addresses were derived on the device from the keys the signer pays.

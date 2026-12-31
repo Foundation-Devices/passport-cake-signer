@@ -334,9 +334,10 @@ Flow:
 4. Prime unwraps the CBOR bytestring into the raw `unsigned_tx_set`.
 5. Prime authenticates/decrypts the wallet2 payload with the selected wallet's
    private view key.
-6. Prime parses transaction construction data, sources, destinations,
-   fee/change, and account/subaddress metadata.
-7. Prime shows the review transaction screen.
+6. Prime parses the transaction construction data, sources, destinations, and
+   account/subaddress metadata, and builds the transaction it will sign.
+7. Prime shows the review transaction screen with that transaction's recipients,
+   change, and fee.
 8. User approves with swipe-to-sign.
 9. Prime signs with the private spend key using the Rust Monero stack.
 10. Prime packages the result as a wallet2 `signed_tx_set`.

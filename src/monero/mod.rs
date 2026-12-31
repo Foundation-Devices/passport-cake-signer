@@ -128,8 +128,8 @@ pub struct RegisteredWallet {
     pub label: String,
 }
 
-/// A human-readable summary of an unsigned transaction, parsed on-device from
-/// the wallet2 `unsigned_txset` so the user can verify it on the review screen
+/// A human-readable summary of the transaction this device will sign for a
+/// wallet2 `unsigned_txset`, so the user can verify it on the review screen
 /// BEFORE the spend key signs anything.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TxSummary {
@@ -138,9 +138,7 @@ pub struct TxSummary {
     pub amount_atomic: u64,
     /// Change returned to this wallet (atomic units).
     pub change_atomic: u64,
-    /// Network fee (atomic units). Implicit (= inputs − outputs) and not stored
-    /// in the unsigned set; 0 until the source walk lands (the signer re-derives
-    /// it authoritatively).
+    /// Network fee (atomic units).
     pub fee_atomic: u64,
     /// Real recipients (change is separate), each with the address derived on
     /// the device from the keys the signer pays and that recipient's amount.

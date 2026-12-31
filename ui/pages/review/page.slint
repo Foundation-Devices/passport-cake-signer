@@ -347,10 +347,7 @@ export component ReviewPagePage inherits Rectangle {
                                 padding-bottom: Size.sz2;
                                 Row { label: "Total sending"; value: Callbacks.amount-xmr + " XMR"; }
                                 Row { label: TR2.lookup(TrId.ReviewChange);  value: Callbacks.change-xmr + " XMR"; }
-                                Row {
-                                    label: TR2.lookup(TrId.ReviewFee);
-                                    value: Callbacks.fee-xmr == "—" ? Callbacks.fee-xmr : Callbacks.fee-xmr + " XMR";
-                                }
+                                Row { label: TR2.lookup(TrId.ReviewFee);     value: Callbacks.fee-xmr + " XMR"; }
                                 Row { label: TR2.lookup(TrId.ReviewOutputs); value: Callbacks.output-count; }
                             }
                         }

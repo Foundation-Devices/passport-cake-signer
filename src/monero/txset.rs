@@ -16,7 +16,7 @@
 
 use std::{collections::HashMap, sync::Mutex};
 
-use super::{Error, Network, Recipient, Result, TxSummary};
+use super::{keys::MoneroKeys, signer, Error, Network, Recipient, Result, TxSummary};
 
 const MAX_VECTOR_ITEMS: usize = 256;
 const MAX_SELECTED_TRANSFERS: usize = 4_096;
@@ -64,52 +64,23 @@ pub struct UnsignedTxSet {
 }
 
 impl UnsignedTxSet {
-    /// Decrypt + summarize a wallet2 `unsigned_tx_set` (simulator/host path).
-    pub fn parse(
-        file: &[u8],
-        view_secret: &[u8; 32],
-        spend_pub: &[u8; 32],
-        network: Network,
-    ) -> Result<Self> {
-        let pt = decrypt(file, view_secret)?;
-        // STRUCTURAL recipients from `dests` (excludes change). This is what the
-        // user must see + verify before signing — the old self-pubkey scan showed
-        // the wrong recipient (and amount 0) for any external send.
+    /// Decrypt a wallet2 `unsigned_tx_set` and summarize the transaction the
+    /// signer builds from it (simulator/host path).
+    pub fn parse(file: &[u8], keys: &MoneroKeys, network: Network) -> Result<Self> {
+        let pt = decrypt(file, &keys.view_secret_bytes())?;
         let spans =
             parse_construction_data(&pt).ok_or_else(|| Error::Parse("construction_data".into()))?;
-        let recipients = parse_dest_entries(&pt, spans.dests)
-            .ok_or_else(|| Error::Parse("destinations".into()))?;
-        if recipients.is_empty() {
-            return Err(Error::Parse(
-                "no destinations found in unsigned tx set".into(),
-            ));
-        }
-        // Every address shown on the review screen is derived on the device from
-        // the exact keys the signer will pay. Cake's `original` display string
-        // is never shown: if it is present it must match, or the set is refused.
-        let recipients = verified_recipients(&recipients, network)?;
-        let sent = recipients
-            .iter()
-            .try_fold(0u64, |acc, r| acc.checked_add(r.amount_atomic))
-            .ok_or_else(|| Error::Parse("recipient amounts overflow".into()))?;
-        let change = change_amount(&pt, spend_pub);
-        let total_in: u64 = parse_sources(&pt)
-            .map(|s| s.iter().map(|x| x.amount).sum())
-            .unwrap_or(0);
-        let fee = total_in.saturating_sub(sent.saturating_add(change));
-        let output_count = recipients.len() + if change > 0 { 1 } else { 0 };
+        let tx = signer::build_tx(&pt, &spans, keys, network)?;
         let summary = TxSummary {
             network,
-            amount_atomic: sent,
-            change_atomic: change,
-            fee_atomic: fee,
-            recipients,
+            amount_atomic: tx.recipients.iter().map(|r| r.amount_atomic).sum(),
+            change_atomic: tx.change,
+            fee_atomic: tx.fee,
+            // The signer always adds a change output, even for no change.
+            output_count: tx.recipients.len() + 1,
+            recipients: tx.recipients,
             subaddr_account: spans.subaddr_account,
             subaddr_indices: spans.subaddr_indices,
-            // On-chain outputs = recipients + the change output (when there is change).
-            // wallet2 always emits a change output unless change is exactly 0, so a
-            // normal send shows 2 here (one to the recipient, one back to us).
-            output_count,
         };
         Ok(Self { network, summary })
     }
@@ -122,12 +93,6 @@ impl UnsignedTxSet {
 // ---------------------------------------------------------------------------
 // Host/sim decode internals
 // ---------------------------------------------------------------------------
-
-pub struct Destination {
-    pub amount: u64,
-    pub spend_pub: [u8; 32],
-    pub view_pub: [u8; 32],
-}
 
 /// Decrypt a wallet2 `unsigned_tx_set` (default magic).
 pub fn decrypt(file: &[u8], view_secret: &[u8; 32]) -> Result<Vec<u8>> {
@@ -205,57 +170,6 @@ fn verify_signature(prefix_hash: &[u8; 32], pubk: &[u8; 32], sig: &[u8; 64]) -> 
     c_prime == c
 }
 
-/// Scan for `varint(amount) || spend_pub(32) || view_pub(32)` destination
-/// entries belonging to this wallet. First pass (enough for the review screen);
-/// a full tx_construction_data walk to split change + compute fee is next.
-/// Amount of `change_dts` (change returned to this wallet). It is serialized
-/// before `splitted_dsts`/`dests`, and `sources` never carry the bare wallet
-/// spend pubkey, so the FIRST occurrence of `wallet_spend_pub` is the change
-/// output. Returns 0 when there is no change.
-pub fn change_amount(pt: &[u8], wallet_spend_pub: &[u8; 32]) -> u64 {
-    let mut i = 0usize;
-    while i + 32 <= pt.len() {
-        if &pt[i..i + 32] == wallet_spend_pub.as_slice() {
-            if let Some(amount) = read_varint_backwards(pt, i) {
-                return amount;
-            }
-        }
-        i += 1;
-    }
-    0
-}
-
-pub fn scan_destinations(pt: &[u8], wallet_spend_pub: &[u8; 32]) -> Vec<Destination> {
-    let mut out: Vec<Destination> = Vec::new();
-    let mut i = 0usize;
-    while i + 64 <= pt.len() {
-        if &pt[i..i + 32] == wallet_spend_pub.as_slice() {
-            if let Some(amount) = read_varint_backwards(pt, i) {
-                let mut spend = [0u8; 32];
-                let mut view = [0u8; 32];
-                spend.copy_from_slice(&pt[i..i + 32]);
-                view.copy_from_slice(&pt[i + 32..i + 64]);
-                // The same output appears in several arrays (dests, splitted_dsts,
-                // change_dts), so collapse identical (amount,address) entries.
-                let dup = out
-                    .iter()
-                    .any(|d| d.amount == amount && d.spend_pub == spend && d.view_pub == view);
-                if !dup {
-                    out.push(Destination {
-                        amount,
-                        spend_pub: spend,
-                        view_pub: view,
-                    });
-                }
-                i += 64;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
 pub fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     let mut value = 0u64;
     let mut shift = 0u32;
@@ -274,23 +188,6 @@ pub fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
         if shift >= 64 {
             return None;
         }
-    }
-}
-
-fn read_varint_backwards(buf: &[u8], addr_pos: usize) -> Option<u64> {
-    if addr_pos == 0 {
-        return None;
-    }
-    let mut start = addr_pos - 1;
-    while start > 0 && buf[start - 1] & 0x80 != 0 {
-        start -= 1;
-    }
-    let mut pos = start;
-    let value = read_varint(buf, &mut pos)?;
-    if pos == addr_pos {
-        Some(value)
-    } else {
-        None
     }
 }
 
@@ -372,7 +269,13 @@ fn parse_source(buf: &[u8], pos: &mut usize) -> Option<ParsedSource> {
     let amount = read_u64_le(buf, pos)?;
     *pos += 1; // rct bool
     let mask = read_32(buf, pos)?;
-    *pos = pos.checked_add(MULTISIG_KLRKI_LEN)?;
+    // wallet2 leaves this all zero unless the wallet is multisig, which this
+    // signer doesn't support.
+    let klrki_end = pos.checked_add(MULTISIG_KLRKI_LEN)?;
+    if buf.get(*pos..klrki_end)?.iter().any(|b| *b != 0) {
+        return None;
+    }
+    *pos = klrki_end;
     Some(ParsedSource {
         ring,
         real_output,
@@ -607,10 +510,8 @@ pub struct DestEntry {
     pub original: String,
 }
 
-/// Structurally parse a `dests` span (count varint + entries). Unlike
-/// [`scan_destinations`], this returns EXTERNAL recipients (addresses that differ
-/// from this wallet), required for any non-self-send. `dests` holds the user's
-/// recipients only (change is separate), so every entry is a real payment.
+/// Structurally parse a `dests` span (count varint + entries). `dests` holds the
+/// user's recipients only (change is separate), so every entry is a real payment.
 pub fn parse_dest_entries(pt: &[u8], span: (usize, usize)) -> Option<Vec<DestEntry>> {
     let mut p = span.0;
     let n = read_varint(pt, &mut p)? as usize;
@@ -737,7 +638,8 @@ mod cryptonight_tests {
     }
 }
 
-/// SFT-8768: the review screen must show the address the signer actually pays.
+/// The review screen must show the address the signer actually pays (SFT-8768)
+/// and the change and fee of the transaction it signs (SFT-9193).
 #[cfg(test)]
 mod review_integrity_tests {
     use super::*;
@@ -785,6 +687,185 @@ mod review_integrity_tests {
             version,
             [7u8; 8],
         )
+    }
+
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        while v >= 0x80 {
+            out.push((v & 0x7f) as u8 | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+        out
+    }
+
+    /// The fixture's plaintext, and where its first source ends.
+    fn fixture_plaintext(keys: &MoneroKeys) -> (Vec<u8>, usize) {
+        let pt = decrypt(DEMO_UNSIGNED, &keys.view_secret_bytes()).unwrap();
+        let mut p = 0;
+        for _ in 0..3 {
+            read_varint(&pt, &mut p).unwrap(); // version, txes count, sources count
+        }
+        parse_source(&pt, &mut p).unwrap();
+        (pt, p)
+    }
+
+    fn is_refused(pt: &[u8], keys: &MoneroKeys) -> bool {
+        let file = reframe(pt, keys);
+        let review = UnsignedTxSet::parse(&file, keys, Network::Stagenet);
+        let signed = signer::build_signed_tx_set(&file, keys, Network::Stagenet);
+        assert_eq!(review.is_err(), signed.is_err());
+        review.is_err()
+    }
+
+    /// Review and sign `pt`, and check the review against what the signed
+    /// transaction does, read from its bytes with the view key the way Cake
+    /// would. Returns the summary.
+    fn review_checked_against_the_signed_tx(pt: &[u8], keys: &MoneroKeys) -> TxSummary {
+        use curve25519_dalek::edwards::CompressedEdwardsY;
+        use monero_wallet::{
+            extra::Extra,
+            ringct::EncryptedAmount,
+            transaction::{NotPruned, Transaction},
+        };
+
+        let file = reframe(pt, keys);
+        let set = UnsignedTxSet::parse(&file, keys, Network::Stagenet).unwrap();
+        let shown = set.summary().clone();
+
+        let signed = signer::build_signed_tx_set(&file, keys, Network::Stagenet).unwrap();
+        let plain = decrypt_with_magic(&signed, &keys.view_secret_bytes(), MAGIC_SIGNED).unwrap();
+        let mut rest = &plain[3..]; // set version, ptx count, pending_tx version
+        let tx = Transaction::<NotPruned>::read(&mut rest).unwrap();
+        let Transaction::V2 {
+            prefix,
+            proofs: Some(proofs),
+        } = tx
+        else {
+            panic!("not a RingCT transaction");
+        };
+
+        // The fee on chain, and the one Cake is told (after the 8-byte dust).
+        assert_eq!(shown.fee_atomic, proofs.base.fee);
+        assert_eq!(rest[8..16], proofs.base.fee.to_le_bytes());
+        assert_eq!(shown.output_count, prefix.outputs.len());
+
+        let (tx_keys, _) = Extra::read(&mut &prefix.extra[..]).unwrap().keys().unwrap();
+        let shared = (keys.view_secret * tx_keys[0].into()).mul_by_cofactor();
+        let spend = EdwardsPoint::mul_base(&keys.spend_secret);
+        let mut received = Vec::new();
+        for (i, output) in prefix.outputs.iter().enumerate() {
+            let mut data = shared.compress().to_bytes().to_vec();
+            data.extend_from_slice(&varint(i as u64));
+            let secret = crate::monero::keccak256(&data);
+            let secret = Scalar::from_bytes_mod_order(secret);
+            let ours = CompressedEdwardsY(output.key.to_bytes());
+            if (EdwardsPoint::mul_base(&secret) + spend).compress() != ours {
+                continue;
+            }
+            let EncryptedAmount::Compact { amount } = proofs.base.encrypted_amounts[i] else {
+                panic!("not a compact amount");
+            };
+            let pad = crate::monero::keccak256(&[&b"amount"[..], secret.as_bytes()].concat());
+            let pad = u64::from_le_bytes(pad[..8].try_into().unwrap());
+            received.push(u64::from_le_bytes(amount) ^ pad);
+        }
+
+        // What comes back to this wallet: the change, and any payment to itself.
+        let own = crate::monero::address::primary_address(
+            Network::Stagenet,
+            &keys.public_spend(),
+            &keys.public_view(),
+        );
+        let mut expected = vec![shown.change_atomic];
+        expected.extend(
+            shown
+                .recipients
+                .iter()
+                .filter(|r| r.address == own)
+                .map(|r| r.amount_atomic),
+        );
+        received.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(received, expected);
+
+        let total_in: u64 = parse_sources(pt).unwrap().iter().map(|s| s.amount).sum();
+        assert_eq!(
+            total_in,
+            shown.amount_atomic + shown.change_atomic + shown.fee_atomic
+        );
+        shown
+    }
+
+    #[test]
+    fn change_and_fee_are_those_of_the_signed_transaction() {
+        let keys = fixture_keys();
+        let (pt, _) = fixture_plaintext(&keys);
+        let shown = review_checked_against_the_signed_tx(&pt, &keys);
+        assert!(shown.change_atomic > 0 && shown.fee_atomic > 0);
+
+        // The phone's own change entry has no say in what is shown.
+        let spans = parse_construction_data(&pt).unwrap();
+        let (start, end) = spans.change_dts;
+        let mut amount = start;
+        let original = read_varint(&pt, &mut amount).unwrap() as usize;
+        amount += original;
+        let mut address = amount;
+        let theirs = read_varint(&pt, &mut address).unwrap();
+        assert_eq!(address + 64 + 2, end);
+        let mut edited = pt[..amount].to_vec();
+        edited.extend_from_slice(&varint(theirs + 1_000_000_000_000));
+        edited.extend_from_slice(&pt[address..]);
+        assert_eq!(review_checked_against_the_signed_tx(&edited, &keys), shown);
+    }
+
+    #[test]
+    fn change_is_shown_for_a_spend_from_another_account() {
+        let keys = fixture_keys();
+        let (mut pt, source_end) = fixture_plaintext(&keys);
+        let shown = review_checked_against_the_signed_tx(&pt, &keys);
+
+        // Move the spent output to subaddress (1, 0) of the same wallet.
+        let offset = crate::monero::keys::subaddress_secret(&keys.view_secret_bytes(), 1, 0);
+        let source = parse_sources(&pt).unwrap().remove(0);
+        let real = source.ring[source.real_output as usize].dest;
+        let moved = curve25519_dalek::edwards::CompressedEdwardsY(real)
+            .decompress()
+            .unwrap()
+            + EdwardsPoint::mul_base(&offset);
+        let at = pt[..source_end]
+            .windows(32)
+            .position(|w| w == real.as_slice())
+            .unwrap();
+        pt[at..at + 32].copy_from_slice(moved.compress().as_bytes());
+        let account = parse_construction_data(&pt).unwrap().dests.1;
+        pt[account..account + 4].copy_from_slice(&1u32.to_le_bytes());
+
+        let moved = review_checked_against_the_signed_tx(&pt, &keys);
+        assert_eq!(moved.subaddr_account, 1);
+        assert_eq!(moved.change_atomic, shown.change_atomic);
+        assert_eq!(moved.fee_atomic, shown.fee_atomic);
+    }
+
+    #[test]
+    fn false_input_amounts_and_multisig_data_are_refused() {
+        let keys = fixture_keys();
+        let (pt, source_end) = fixture_plaintext(&keys);
+        assert!(!is_refused(&pt, &keys));
+
+        // amount (8), rct flag (1), mask (32), multisig_kLRki
+        let multisig = source_end - MULTISIG_KLRKI_LEN;
+        let amount = multisig - 32 - 1 - 8;
+        let stated = u64::from_le_bytes(pt[amount..amount + 8].try_into().unwrap());
+        let mut edited = pt.clone();
+        edited[amount..amount + 8].copy_from_slice(&(stated + 1).to_le_bytes());
+        assert!(is_refused(&edited, &keys));
+
+        for at in [multisig, source_end - 1] {
+            let mut edited = pt.clone();
+            edited[at] = 1;
+            assert!(is_refused(&edited, &keys));
+        }
     }
 
     #[test]
@@ -861,13 +942,7 @@ mod review_integrity_tests {
         assert!(!dests.is_empty());
 
         // Untampered: every shown address is the one derived from the paid keys.
-        let set = UnsignedTxSet::parse(
-            DEMO_UNSIGNED,
-            &keys.view_secret_bytes(),
-            &keys.public_spend(),
-            Network::Stagenet,
-        )
-        .unwrap();
+        let set = UnsignedTxSet::parse(DEMO_UNSIGNED, &keys, Network::Stagenet).unwrap();
         for (shown, d) in set.summary().recipients.iter().zip(&dests) {
             let derived = if d.is_subaddress {
                 crate::monero::address::subaddress_address(
@@ -897,18 +972,7 @@ mod review_integrity_tests {
         let ol = read_varint(&pt, &mut p).unwrap() as usize;
         let rest_start = p + ol; // amount varint + keys + flags + later entries
         tampered.extend_from_slice(&pt[..entry_start]);
-        let mut len_buf = Vec::new();
-        let mut v = expected.len() as u64;
-        loop {
-            let b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v == 0 {
-                len_buf.push(b);
-                break;
-            }
-            len_buf.push(b | 0x80);
-        }
-        tampered.extend_from_slice(&len_buf);
+        tampered.extend_from_slice(&varint(expected.len() as u64));
         tampered.extend_from_slice(expected.as_bytes());
         let mut q = rest_start;
         read_varint(&pt, &mut q).unwrap(); // amount
@@ -924,29 +988,11 @@ mod review_integrity_tests {
         assert_eq!(t_dests[0].spend_pub, point(7));
 
         let file = reframe(&tampered, &keys);
-        assert!(UnsignedTxSet::parse(
-            &file,
-            &keys.view_secret_bytes(),
-            &keys.public_spend(),
-            Network::Stagenet,
-        )
-        .is_err());
-        assert!(crate::monero::signer::build_signed_tx_set(
-            &file,
-            &keys,
-            Network::Stagenet,
-            20_000
-        )
-        .is_err());
+        assert!(UnsignedTxSet::parse(&file, &keys, Network::Stagenet).is_err());
+        assert!(signer::build_signed_tx_set(&file, &keys, Network::Stagenet).is_err());
 
         // Control: the untampered plaintext, reframed the same way, still signs.
         let control = reframe(&pt, &keys);
-        assert!(UnsignedTxSet::parse(
-            &control,
-            &keys.view_secret_bytes(),
-            &keys.public_spend(),
-            Network::Stagenet,
-        )
-        .is_ok());
+        assert!(UnsignedTxSet::parse(&control, &keys, Network::Stagenet).is_ok());
     }
 }

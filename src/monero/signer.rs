@@ -15,10 +15,15 @@
 use super::keys::MoneroKeys;
 use super::Network;
 
+/// Fee rate of every transaction this device builds, in atomic units per
+/// weight unit. About wallet2's own fee; clears the network minimum.
+const FEE_PER_WEIGHT: u64 = 20_000;
+
 #[derive(Debug)]
 pub enum SignError {
     Decrypt,
     Parse(&'static str),
+    Build(super::Error),
     Serai(String),
     #[allow(dead_code)]
     Unsupported,
@@ -29,6 +34,7 @@ impl core::fmt::Display for SignError {
         match self {
             SignError::Decrypt => write!(f, "decrypt failed"),
             SignError::Parse(s) => write!(f, "parse: {s}"),
+            SignError::Build(e) => write!(f, "{e}"),
             SignError::Serai(s) => write!(f, "{s}"),
             SignError::Unsupported => write!(f, "on-device signing not wired (host/sim only)"),
         }
@@ -50,10 +56,13 @@ mod imp {
     use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
     use zeroize::Zeroizing;
 
-    use super::{MoneroKeys, Network, SignError};
+    use super::{MoneroKeys, Network, SignError, FEE_PER_WEIGHT};
     use crate::monero::keccak256;
     use crate::monero::keys::subaddress_secret;
-    use crate::monero::txset::{decrypt, parse_sources, ParsedSource};
+    use crate::monero::txset::{
+        parse_dest_entries, parse_sources, verified_recipients, CdataSpans, ParsedSource,
+    };
+    use crate::monero::{Error, Recipient, Result};
 
     fn write_varint(mut v: u64, out: &mut Vec<u8>) {
         loop {
@@ -149,16 +158,16 @@ mod imp {
         keys: &MoneroKeys,
         account: u32,
         subaddr_indices: &[u32],
-    ) -> Result<Vec<u8>, SignError> {
+    ) -> Result<Vec<u8>> {
         let mut b = Vec::with_capacity(128 + src.ring.len() * 64);
         let real = src
             .ring
             .get(src.real_output as usize)
-            .ok_or(SignError::Parse("real output index"))?;
+            .ok_or_else(|| Error::Parse("real output index".into()))?;
         b.extend_from_slice(&real.dest);
         b.extend_from_slice(
             &input_key_offset(src, keys, account, subaddr_indices)
-                .ok_or(SignError::Parse("input key offset"))?,
+                .ok_or_else(|| Error::Parse("input key offset".into()))?,
         );
         b.extend_from_slice(&src.mask);
         b.extend_from_slice(&src.amount.to_le_bytes());
@@ -203,30 +212,41 @@ mod imp {
         Zeroizing::new(keccak256(&input))
     }
 
-    pub fn sign_unsigned_tx(
-        unsigned_file: &[u8],
+    /// The transaction this device signs for a tx set, and the amounts in it.
+    pub struct BuiltTx {
+        signable: SignableTransaction,
+        seed: Zeroizing<[u8; 32]>,
+        pub recipients: Vec<Recipient>,
+        pub change: u64,
+        pub fee: u64,
+    }
+
+    /// Build the transaction for a decrypted tx set. The review screen and the
+    /// signer both go through here, so the recipients, change and fee the user
+    /// approves are those of the transaction that gets signed (SFT-9193). The
+    /// phone's own change and fee figures are never read.
+    pub fn build_tx(
+        pt: &[u8],
+        spans: &CdataSpans,
         keys: &MoneroKeys,
         network: Network,
-        fee_per_weight: u64,
-    ) -> Result<Vec<u8>, SignError> {
-        let view_secret = keys.view_secret_bytes();
-        let spend_pub = keys.public_spend();
-        let pt = decrypt(unsigned_file, &view_secret).map_err(|_| SignError::Decrypt)?;
-        let sources = parse_sources(&pt).ok_or(SignError::Parse("sources"))?;
-        if sources.is_empty() {
-            return Err(SignError::Parse("no sources"));
-        }
-
-        use crate::monero::txset::{parse_construction_data, parse_dest_entries};
-        let spans = parse_construction_data(&pt).ok_or(SignError::Parse("construction_data"))?;
-
+    ) -> Result<BuiltTx> {
+        let sources = parse_sources(pt).ok_or_else(|| Error::Parse("sources".into()))?;
         let net = serai_network(network);
 
         let mut inputs = Vec::with_capacity(sources.len());
         for s in &sources {
             let bytes = input_bytes(s, keys, spans.subaddr_account, &spans.subaddr_indices)?;
             let owd = OutputWithDecoys::read(&mut &bytes[..])
-                .map_err(|e| SignError::Serai(format!("input: {e:?}")))?;
+                .map_err(|e| Error::Sign(format!("input: {e:?}")))?;
+            // The phone states each input's amount, and the change is what is
+            // left of them. CLSAG would refuse a false amount, but only after
+            // the user has reviewed it.
+            if owd.commitment().commit() != owd.decoys().signer_ring_members()[1] {
+                return Err(Error::Parse(
+                    "input amount does not match its commitment".into(),
+                ));
+            }
             inputs.push(owd);
         }
 
@@ -235,20 +255,19 @@ mod imp {
         // only worked for self-sends); honors subaddress recipients.
         use monero_wallet::address::AddressType;
 
-        let dests = parse_dest_entries(&pt, spans.dests).ok_or(SignError::Parse("dests"))?;
-        // Same checks as the review screen (SFT-8768): integrated addresses,
-        // invalid points and a display string that disagrees with the keys
-        // being paid all stop signing, so nothing the user did not see is paid.
-        let recipients = crate::monero::txset::verified_recipients(&dests, network)
-            .map_err(|_| SignError::Parse("recipient failed the on-device address check"))?;
+        let dests =
+            parse_dest_entries(pt, spans.dests).ok_or_else(|| Error::Parse("dests".into()))?;
+        // Integrated addresses, invalid points and a display string that
+        // disagrees with the keys being paid are all refused (SFT-8768).
+        let recipients = verified_recipients(&dests, network)?;
         let mut payments: Vec<(MoneroAddress, u64)> = Vec::new();
         for r in &recipients {
             let spend_pt = curve25519_dalek::edwards::CompressedEdwardsY(r.spend_pub)
                 .decompress()
-                .ok_or(SignError::Parse("dest spend point"))?;
+                .ok_or_else(|| Error::Parse("dest spend point".into()))?;
             let view_pt = curve25519_dalek::edwards::CompressedEdwardsY(r.view_pub)
                 .decompress()
-                .ok_or(SignError::Parse("dest view point"))?;
+                .ok_or_else(|| Error::Parse("dest view point".into()))?;
             let kind = if r.is_subaddress {
                 AddressType::Subaddress
             } else {
@@ -263,27 +282,30 @@ mod imp {
             payments.push((addr, r.amount_atomic));
         }
         if payments.is_empty() {
-            return Err(SignError::Parse("no destination"));
+            return Err(Error::Parse(
+                "no destinations found in unsigned tx set".into(),
+            ));
         }
 
-        let spend_point = curve25519_dalek::edwards::CompressedEdwardsY(spend_pub)
+        let spend_point = curve25519_dalek::edwards::CompressedEdwardsY(keys.public_spend())
             .decompress()
-            .ok_or(SignError::Parse("spend point"))?;
-        let view_scalar = curve25519_dalek::scalar::Scalar::from_bytes_mod_order(view_secret);
+            .ok_or_else(|| Error::Parse("spend point".into()))?;
+        let view_scalar =
+            curve25519_dalek::scalar::Scalar::from_bytes_mod_order(keys.view_secret_bytes());
         let view_pair = ViewPair::new(
             SeraiPoint::from(spend_point),
             Zeroizing::new(SeraiScalar::from(view_scalar)),
         )
-        .map_err(|e| SignError::Serai(format!("view pair: {e:?}")))?;
+        .map_err(|e| Error::Sign(format!("view pair: {e:?}")))?;
         let change_out = Change::new(view_pair, None);
 
-        let fee_rate = monero_wallet::interface::FeeRate::new(fee_per_weight, 10_000)
-            .ok_or(SignError::Serai("fee rate".into()))?;
+        let fee_rate = monero_wallet::interface::FeeRate::new(FEE_PER_WEIGHT, 10_000)
+            .ok_or_else(|| Error::Sign("fee rate".into()))?;
         // The outgoing view key and the CLSAG nonce RNG must be secret. Both
         // come from a seed keyed by the spend secret (SFT-8536): the tx set is
         // written by the phone, so a seed derived from it alone would let the
         // phone recompute the nonce and solve for the spend key.
-        let seed = signing_seed(keys, &pt);
+        let seed = signing_seed(keys, pt);
 
         let signable = SignableTransaction::new(
             RctType::ClsagBulletproofPlus,
@@ -294,15 +316,34 @@ mod imp {
             vec![],
             fee_rate,
         )
-        .map_err(|e| SignError::Serai(format!("build: {e:?}")))?;
+        .map_err(|e| Error::Sign(format!("build: {e:?}")))?;
 
-        let spend_scalar =
-            curve25519_dalek::scalar::Scalar::from_bytes_mod_order(keys.spend_secret_bytes());
-        let mut rng = ChaCha20Rng::from_seed(*seed);
-        let tx = signable
-            .sign(&mut rng, &Zeroizing::new(SeraiScalar::from(spend_scalar)))
-            .map_err(|e| SignError::Serai(format!("sign: {e:?}")))?;
-        Ok(tx.serialize())
+        // The same sum serai puts in the change output. `new` has checked that
+        // both totals fit a u64 and that the inputs cover payments plus fee.
+        let total_in: u64 = sources.iter().map(|s| s.amount).sum();
+        let sent: u64 = recipients.iter().map(|r| r.amount_atomic).sum();
+        let fee = signable.necessary_fee();
+        Ok(BuiltTx {
+            signable,
+            seed,
+            recipients,
+            change: total_in - sent - fee,
+            fee,
+        })
+    }
+
+    impl BuiltTx {
+        /// Sign, and return the raw consensus transaction.
+        pub fn sign(self, keys: &MoneroKeys) -> std::result::Result<Vec<u8>, SignError> {
+            let spend_scalar =
+                curve25519_dalek::scalar::Scalar::from_bytes_mod_order(keys.spend_secret_bytes());
+            let mut rng = ChaCha20Rng::from_seed(*self.seed);
+            let tx = self
+                .signable
+                .sign(&mut rng, &Zeroizing::new(SeraiScalar::from(spend_scalar)))
+                .map_err(|e| SignError::Serai(format!("sign: {e:?}")))?;
+            Ok(tx.serialize())
+        }
     }
 
     /// Build a wallet2 `signed_tx_set` from scratch (no reference set) — the real
@@ -316,23 +357,22 @@ mod imp {
         unsigned: &[u8],
         keys: &MoneroKeys,
         network: Network,
-        fee_per_weight: u64,
-    ) -> Result<Vec<u8>, SignError> {
+    ) -> std::result::Result<Vec<u8>, SignError> {
         use monero_wallet::transaction::{Input, NotPruned, Transaction};
 
         use crate::monero::txset::{
-            change_amount, decrypt, encrypt_tx_set, parse_construction_data, parse_dest_entries,
-            parse_sources, MAGIC_SIGNED,
+            decrypt, encrypt_tx_set, parse_construction_data, MAGIC_SIGNED,
         };
 
         let view_secret = keys.view_secret_bytes();
         let view_pub = keys.public_view();
-        let spend_pub = keys.public_spend();
 
         let pt = decrypt(unsigned, &view_secret).map_err(|_| SignError::Decrypt)?;
         let sp = parse_construction_data(&pt).ok_or(SignError::Parse("construction_data"))?;
 
-        let tx_bytes = sign_unsigned_tx(unsigned, keys, network, fee_per_weight)?;
+        let built = build_tx(&pt, &sp, keys, network).map_err(SignError::Build)?;
+        let fee = built.fee;
+        let tx_bytes = built.sign(keys)?;
         let tx = Transaction::<NotPruned>::read(&mut &tx_bytes[..])
             .map_err(|e| SignError::Serai(format!("reparse tx: {e:?}")))?;
         // Sanity: the signed tx must carry a key-image input.
@@ -340,17 +380,6 @@ mod imp {
             Some(Input::ToKey { .. }) => {}
             _ => return Err(SignError::Parse("input not ToKey")),
         }
-
-        // Bookkeeping fee = inputs − (recipients + change), recipients from the
-        // structural `dests` parse so external sends compute correctly.
-        let total_in: u64 = parse_sources(&pt)
-            .map(|s| s.iter().map(|x| x.amount).sum())
-            .unwrap_or(0);
-        let recipients_out: u64 = parse_dest_entries(&pt, sp.dests)
-            .map(|v| v.iter().map(|d| d.amount).sum())
-            .unwrap_or(0);
-        let change_out = change_amount(&pt, &spend_pub);
-        let fee = total_in.saturating_sub(recipients_out.saturating_add(change_out));
 
         let cut = |s: (usize, usize)| &pt[s.0..s.1];
         let mut plain = Vec::with_capacity(tx_bytes.len() + (sp.cdata.1 - sp.cdata.0) + 256);
@@ -391,11 +420,7 @@ mod imp {
     }
 }
 
-pub use imp::build_signed_tx_set;
-// `sign_unsigned_tx` is used internally by `build_signed_tx_set`; re-exported for
-// tests / raw-tx callers.
-#[allow(unused_imports)]
-pub use imp::sign_unsigned_tx;
+pub use imp::{build_signed_tx_set, build_tx};
 
 // ---------------------------------------------------------------------------
 // Port verification: run the app's OWN build_signed_tx_set on the embedded
@@ -478,7 +503,7 @@ mod port_tests {
     #[test]
     fn build_signed_tx_set_on_fixture() {
         let keys = fixture_keys();
-        let out = build_signed_tx_set(DEMO_UNSIGNED, &keys, Network::Stagenet, 20_000)
+        let out = build_signed_tx_set(DEMO_UNSIGNED, &keys, Network::Stagenet)
             .expect("build_signed_tx_set");
 
         // Framed as a wallet2 signed_tx_set.
