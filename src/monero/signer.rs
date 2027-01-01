@@ -47,7 +47,7 @@ impl core::fmt::Display for SignError {
 // ---------------------------------------------------------------------------
 mod imp {
     use monero_wallet::{
-        address::{MoneroAddress, Network as SeraiNetwork},
+        address::{MoneroAddress, Network as SeraiNetwork, SubaddressIndex},
         ed25519::{Point as SeraiPoint, Scalar as SeraiScalar},
         ringct::RctType,
         send::{Change, SignableTransaction},
@@ -297,7 +297,10 @@ mod imp {
             Zeroizing::new(SeraiScalar::from(view_scalar)),
         )
         .map_err(|e| Error::Sign(format!("view pair: {e:?}")))?;
-        let change_out = Change::new(view_pair, None);
+        // Like wallet2, return the change to the first address of the account
+        // being spent. `input_key_offset` has tied every input to that account,
+        // so the phone can't send the change to another one.
+        let change_out = Change::new(view_pair, SubaddressIndex::new(spans.subaddr_account, 0));
 
         let fee_rate = monero_wallet::interface::FeeRate::new(FEE_PER_WEIGHT, 10_000)
             .ok_or_else(|| Error::Sign("fee rate".into()))?;

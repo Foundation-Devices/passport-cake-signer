@@ -350,6 +350,8 @@ Signer details:
 - Reconstructs `OutputWithDecoys` from the exact ring and derived one-time key.
 - Handles subaddress input offsets by testing candidate derivations against the
   real output public key.
+- Sends the change to the first address of the account being spent, as wallet2
+  does.
 - Reconstructs the wallet2 `signed_tx_set` envelope Cake expects.
 
 Known signer constraints:

@@ -643,7 +643,7 @@ mod cryptonight_tests {
 #[cfg(test)]
 mod review_integrity_tests {
     use super::*;
-    use crate::monero::keys::MoneroKeys;
+    use crate::monero::keys::{subaddress_secret, MoneroKeys};
     use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
 
     const DEMO_UNSIGNED: &[u8] = include_bytes!("../../resources/demo_unsigned_monero_tx");
@@ -752,15 +752,23 @@ mod review_integrity_tests {
 
         let (tx_keys, _) = Extra::read(&mut &prefix.extra[..]).unwrap().keys().unwrap();
         let shared = (keys.view_secret * tx_keys[0].into()).mul_by_cofactor();
-        let spend = EdwardsPoint::mul_base(&keys.spend_secret);
+        let main = EdwardsPoint::mul_base(&keys.spend_secret);
+        // The first address of the account the spend comes from.
+        let spent_from = match shown.subaddr_account {
+            0 => main,
+            n => main + EdwardsPoint::mul_base(&subaddress_secret(&keys.view_secret_bytes(), n, 0)),
+        };
         let mut received = Vec::new();
         for (i, output) in prefix.outputs.iter().enumerate() {
             let mut data = shared.compress().to_bytes().to_vec();
             data.extend_from_slice(&varint(i as u64));
             let secret = crate::monero::keccak256(&data);
             let secret = Scalar::from_bytes_mod_order(secret);
-            let ours = CompressedEdwardsY(output.key.to_bytes());
-            if (EdwardsPoint::mul_base(&secret) + spend).compress() != ours {
+            let key = CompressedEdwardsY(output.key.to_bytes())
+                .decompress()
+                .unwrap();
+            let paid_to = key - EdwardsPoint::mul_base(&secret);
+            if paid_to != main && paid_to != spent_from {
                 continue;
             }
             let EncryptedAmount::Compact { amount } = proofs.base.encrypted_amounts[i] else {
@@ -768,22 +776,24 @@ mod review_integrity_tests {
             };
             let pad = crate::monero::keccak256(&[&b"amount"[..], secret.as_bytes()].concat());
             let pad = u64::from_le_bytes(pad[..8].try_into().unwrap());
-            received.push(u64::from_le_bytes(amount) ^ pad);
+            let amount = u64::from_le_bytes(amount) ^ pad;
+            received.push((paid_to.compress().to_bytes(), amount));
         }
 
-        // What comes back to this wallet: the change, and any payment to itself.
+        // What comes back to this wallet: the change, to the account the spend
+        // comes from, and any payment to the main address.
         let own = crate::monero::address::primary_address(
             Network::Stagenet,
             &keys.public_spend(),
             &keys.public_view(),
         );
-        let mut expected = vec![shown.change_atomic];
+        let mut expected = vec![(spent_from.compress().to_bytes(), shown.change_atomic)];
         expected.extend(
             shown
                 .recipients
                 .iter()
                 .filter(|r| r.address == own)
-                .map(|r| r.amount_atomic),
+                .map(|r| (r.spend_pub, r.amount_atomic)),
         );
         received.sort_unstable();
         expected.sort_unstable();
@@ -820,13 +830,13 @@ mod review_integrity_tests {
     }
 
     #[test]
-    fn change_is_shown_for_a_spend_from_another_account() {
+    fn change_goes_back_to_the_account_the_spend_comes_from() {
         let keys = fixture_keys();
         let (mut pt, source_end) = fixture_plaintext(&keys);
         let shown = review_checked_against_the_signed_tx(&pt, &keys);
 
         // Move the spent output to subaddress (1, 0) of the same wallet.
-        let offset = crate::monero::keys::subaddress_secret(&keys.view_secret_bytes(), 1, 0);
+        let offset = subaddress_secret(&keys.view_secret_bytes(), 1, 0);
         let source = parse_sources(&pt).unwrap().remove(0);
         let real = source.ring[source.real_output as usize].dest;
         let moved = curve25519_dalek::edwards::CompressedEdwardsY(real)
