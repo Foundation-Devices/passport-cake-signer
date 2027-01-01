@@ -3,7 +3,8 @@
 Date: 2026-07-27
 
 Status: original proof of concept hardware-tested; standalone Foundation SDK
-1.0.0 port software-validated, with KeyOS 1.4 hardware re-validation pending
+1.0.0 port software-validated, since moved to SDK 1.1.0, with KeyOS 1.4
+hardware re-validation pending
 
 Canonical Prime app repository:
 `https://github.com/Foundation-Devices/passport-cake-signer`
@@ -14,7 +15,7 @@ Companion Cake Android fork:
 Cake upstream target:
 `https://github.com/cake-tech/cake_wallet`
 
-Build target: Foundation SDK 1.0.0 / KeyOS 1.4 beta (no KeyOS source checkout)
+Build target: Foundation SDK 1.1.0 / KeyOS 1.4 (no KeyOS source checkout)
 
 > Historical note: sections describing QuantumLink document the Foundation-
 > internal proof of concept. The public, independently signed 1.4 package uses

@@ -1,6 +1,6 @@
 # Foundation SDK setup
 
-This app targets Foundation SDK 1.0.0 and KeyOS 1.4 beta.
+This app targets Foundation SDK 1.1.0 and KeyOS 1.4.
 
 1. Install the Foundation SDK bundle for your operating system and put its
    `foundation` binary on `PATH`.

@@ -7,15 +7,16 @@ derivation, and wallet management.
 This repository builds as a standalone Foundation SDK application. It does not
 need a KeyOS source checkout and must not be copied into a KeyOS workspace.
 
-Software validation for the SDK 1.0.0 port is complete. The earlier proof of
-concept was exercised on hardware before this port; version 0.2.1 still needs
-the [KeyOS 1.4 hardware matrix](docs/keyos-1.4-hardware-validation.md) run on a
+Software validation for the SDK 1.0.0 port is complete, and the app has since
+moved to SDK 1.1.0. The earlier proof of concept was exercised on hardware
+before this port; version 0.2.1 still needs the
+[KeyOS 1.4 hardware matrix](docs/keyos-1.4-hardware-validation.md) run on a
 Passport Prime before the port itself is described as hardware-validated.
 
 ## Requirements
 
 - Passport Prime running KeyOS 1.4 beta or newer
-- Foundation SDK 1.0.0 for KeyOS 1.4
+- Foundation SDK 1.1.0 for KeyOS 1.4
 - Nix, Git, and the SDK's `foundation` command on `PATH`
 
 Run all commands from the repository root.
